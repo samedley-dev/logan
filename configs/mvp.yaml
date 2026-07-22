@@ -1,0 +1,104 @@
+run:
+  run_id: archive48_protocol_v4
+  output_root: ../runs
+  seed: 42
+progress: {enabled: true, mininterval: 1.0}
+data:
+  logs_dir: /home/v_samedov/logs
+  include_datasets: [archive_48]
+  layout_priority: [drain_preproc_logs, prefiltering_logs]
+  incident_dir_regex: '^(?P<ordinal>[0-9]+)_(?P<source>.+)_(?P<root_cause>[^_]+)_(?P<stream>sp[0-9]+)$'
+  null_root_cause_tokens: ['', unknown, unresolved, none, 'null', nan]
+  excluded_root_causes: [Normal]
+split:
+  validation_share: 0.20
+  holdout_share: 0.20
+  holdout_status: observed_pilot_holdout
+segmentation:
+  sigma_multiplier: 2.0
+  sigma_ddof: 1
+  candidate_methods: [time_gap]
+  validity:
+    maximum_singleton_share: 0.2
+  stability:
+    repeated_fits: 3
+    subsample_share: 0.8
+    seeds: [101, 211, 307]
+    silhouette_epsilon: 0.1
+  pseudo_clusters: {jaccard_threshold: 0.6, strict_threshold: true, block_size: 512}
+  candidates:
+    - {name: time_gap, threshold_seconds: 0.1}
+    - {name: time_gap, threshold_seconds: 1.0}
+    - {name: time_gap, threshold_seconds: 30.0}
+    - {name: time_gap, threshold_seconds: 60.0}
+    - {name: time_gap, threshold_seconds: 120.0}
+    # - {name: time_gap, threshold_seconds: 180.0}
+    # - {name: time_gap, threshold_seconds: 300.0}
+    #- {name: sigma_time_gap, epsilon: 0.0001}
+    #- {name: voting_experts, window_size: 2, minimum_votes: 4}
+    #- {name: voting_experts, window_size: 3, minimum_votes: 3}
+    #- {name: voting_experts, window_size: 4, minimum_votes: 3}
+states:
+  min_cluster_sizes: [5, 10, 20, 50]
+  min_samples: [1, 2, 5]
+  tfidf_ngram_max: 2
+  membership_strengths: [0.0, 0.1, 0.25, 0.5]
+  minimum_unique_coverage: 0.50
+  minimum_occurrence_coverage: 0.50
+  maximum_noise_share: 0.50
+  maximum_dominant_state_share: 0.80
+  minimum_incident_support: 2
+  silhouette_epsilon: 0.01
+  maximum_dense_bytes: 1073741824
+rca:
+  retrieval_depth: 5
+  vote_k: [1, 3, 5]
+  metric_cutoffs: [1, 3, 5]
+  transition_weights: [0, 0.1, 0.25, 0.5, 0.75, 1]
+  bootstrap_samples: 2000
+  bootstrap_seed: 42
+  confidence_level: 0.95
+  primary_metric: nDCG@5
+forecasting:
+  ngram_order: 3
+  smoothing_alpha: 1.0
+  device: auto
+  attention_backend: causal_linear
+  attention_epsilon: 0.000001
+  chunk_size: 2048
+  d_model: 128
+  n_heads: 8
+  n_layers: 3
+  feedforward_multiplier: 4
+  position_frequency_base: 10000.0
+  dropout: 0.10
+  batch_size: 8
+  gradient_accumulation_steps: 1
+  learning_rate: 0.001
+  maximum_epochs: 50
+  early_stopping_patience: 7
+  gradient_clip: 1.0
+  time_hidden_size: 128
+  time_learning_rate: 0.001
+  time_maximum_epochs: 50
+  sigma_min: 0.0001
+  interval_level: 0.90
+  mixture_bisection_tolerance: 0.000001
+  mixture_bisection_iterations: 100
+  mixture_initial_upper: 1.0
+  mixture_sigma_span: 8.0
+  mixture_expansion_factor: 2.0
+  state_top_k: [1, 3, 5]
+  prediction_top_k: 5
+  probability_floor: 0.000000000001
+  probability_sum_tolerance: 0.000001
+  rare_state_max_support: 5
+  time_seed: 43
+  next_distinct_state_ablation: false
+projected_rca: {enabled: true, hard_argmax_ablation: true}
+artifacts:
+  schema_version: 3
+  maximum_file_count: 80
+  maximum_total_bytes: 1073741824
+  maximum_prediction_bytes: 268435456
+runtime_estimate: {full_run_seconds_low: 1200, full_run_seconds_high: 7200}
