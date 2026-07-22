@@ -6,7 +6,7 @@ from collections.abc import Sequence
 
 import numpy as np
 
-from mlbeaver.domain import SegmentationResult, SegmenterIncident
+from logan.domain import SegmentationResult, SegmenterIncident
 
 Partition = tuple[int, ...]
 TOKEN_PATTERN = re.compile(r"\w+", flags=re.UNICODE)

@@ -5,13 +5,13 @@ from typing import Annotated
 
 import typer
 
-from mlbeaver.config import load_config
-from mlbeaver.pipeline import run_experiment
-from mlbeaver.storage import execute_reports
+from logan.config import load_config
+from logan.pipeline import run_experiment
+from logan.storage import execute_reports
 
 app = typer.Typer(
-    name="mlb",
-    help="ML Beaver JMLC scientific MVP",
+    name="logan",
+    help="Logan JMLC scientific MVP",
     no_args_is_help=True,
     add_completion=False,
 )

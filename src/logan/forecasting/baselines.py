@@ -7,7 +7,7 @@ from typing import Protocol
 
 import numpy as np
 
-from mlbeaver.domain import StateSequence
+from logan.domain import StateSequence
 
 
 class StateForecaster(Protocol):

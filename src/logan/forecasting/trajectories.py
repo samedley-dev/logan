@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from mlbeaver.domain import StateSequence
+from logan.domain import StateSequence
 
 
 def compress_state_trajectory(

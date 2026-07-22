@@ -11,15 +11,15 @@ from scipy.special import ndtr, ndtri
 from torch import nn
 from torch.nn import functional as F
 
-from mlbeaver.config import ForecastConfig
-from mlbeaver.domain import StateSequence
-from mlbeaver.forecasting.finite import (
+from logan.config import ForecastConfig
+from logan.domain import StateSequence
+from logan.forecasting.finite import (
     NonFiniteError,
     require_finite_gradients,
     require_finite_parameters,
     require_finite_tensor,
 )
-from mlbeaver.forecasting.transformer import (
+from logan.forecasting.transformer import (
     TransformerChunk,
     TransformerFit,
     iter_transformer_chunks,

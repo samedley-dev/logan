@@ -9,7 +9,7 @@
 *.py[cod]
 *.egg-info/
 
-/.venv_protocol_v3
+/.venv_logan
 /.codex
 /runs
 /scripts

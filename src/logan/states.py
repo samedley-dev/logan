@@ -19,9 +19,9 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics import silhouette_score
 from sklearn.preprocessing import normalize
 
-from mlbeaver.config import StateConfig
-from mlbeaver.domain import EventOccurrence, Incident, SegmentationResult, StateSequence
-from mlbeaver.identity import exact_event_signature
+from logan.config import StateConfig
+from logan.domain import EventOccurrence, Incident, SegmentationResult, StateSequence
+from logan.identity import exact_event_signature
 
 UNKNOWN_STATE = 0
 STATE_ARTIFACT_SCHEMA_VERSION = 3

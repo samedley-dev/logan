@@ -13,8 +13,8 @@ import pandas as pd
 import pyarrow.parquet as pq
 from tqdm.auto import tqdm
 
-from mlbeaver.config import DataConfig, ExperimentConfig
-from mlbeaver.domain import UNSEEN_ATOMIC_ID, Incident, IncidentKey
+from logan.config import DataConfig, ExperimentConfig
+from logan.domain import UNSEEN_ATOMIC_ID, Incident, IncidentKey
 
 NATIVE_COLUMNS = {
     "timestamp": "Date",

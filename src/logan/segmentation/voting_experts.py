@@ -8,8 +8,8 @@ from typing import Any
 import numpy as np
 from typing_extensions import Self
 
-from mlbeaver.domain import Boundary, BoundaryProvenance, SegmenterIncident
-from mlbeaver.segmentation.base import Segmenter
+from logan.domain import Boundary, BoundaryProvenance, SegmenterIncident
+from logan.segmentation.base import Segmenter
 
 NGram = tuple[int, ...]
 

@@ -6,9 +6,9 @@ import numpy as np
 from scipy import sparse
 from sklearn.preprocessing import normalize
 
-from mlbeaver.domain import IncidentKey, StateSequence
-from mlbeaver.rca import CosineKNNRCA
-from mlbeaver.representations import StateRepresentation
+from logan.domain import IncidentKey, StateSequence
+from logan.rca import CosineKNNRCA
+from logan.representations import StateRepresentation
 
 
 def soft_project_vector(

@@ -12,10 +12,10 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.data import DataLoader
 
-from mlbeaver.config import ForecastConfig
-from mlbeaver.domain import StateSequence
-from mlbeaver.forecasting.dataset import IncidentForecastDataset, NumericScaler, collate_incidents
-from mlbeaver.forecasting.finite import (
+from logan.config import ForecastConfig
+from logan.domain import StateSequence
+from logan.forecasting.dataset import IncidentForecastDataset, NumericScaler, collate_incidents
+from logan.forecasting.finite import (
     NonFiniteError,
     require_finite_gradients,
     require_finite_parameters,

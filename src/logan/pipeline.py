@@ -24,59 +24,59 @@ from scipy import sparse
 from sklearn.metrics import f1_score
 from tqdm.auto import tqdm
 
-from mlbeaver.config import ExperimentConfig, SegmenterCandidate
-from mlbeaver.data import (
+from logan.config import ExperimentConfig, SegmenterCandidate
+from logan.data import (
     AtomicEncoder,
     data_quality_payload,
     discover_messages,
     load_incidents,
     make_splits,
 )
-from mlbeaver.domain import Incident, SegmentationResult, SegmenterIncident, StateSequence
-from mlbeaver.forecasting.baselines import (
+from logan.domain import Incident, SegmentationResult, SegmenterIncident, StateSequence
+from logan.forecasting.baselines import (
     MarkovForecaster,
     StateForecaster,
     StateNGramForecaster,
     UnigramForecaster,
     baseline_predictions,
 )
-from mlbeaver.forecasting.finite import NonFiniteError
-from mlbeaver.forecasting.time_model import time_predictions, train_time_head
-from mlbeaver.forecasting.transformer import train_transformer, transformer_predictions
-from mlbeaver.identity import exact_event_signature
-from mlbeaver.projected_rca import run_projected_rca
-from mlbeaver.rca import (
+from logan.forecasting.finite import NonFiniteError
+from logan.forecasting.time_model import time_predictions, train_time_head
+from logan.forecasting.transformer import train_transformer, transformer_predictions
+from logan.identity import exact_event_signature
+from logan.projected_rca import run_projected_rca
+from logan.rca import (
     CosineKNNRCA,
     evaluate_rca,
     paired_bootstrap_difference,
 )
-from mlbeaver.representations import (
+from logan.representations import (
     RepresentationMatrices,
     StateRepresentation,
     WholeLogTfidf,
     build_representation_bundle,
 )
-from mlbeaver.segmentation.base import Segmenter
-from mlbeaver.segmentation.gaps import SigmaTimeGapSegmenter, TimeGapSegmenter
-from mlbeaver.segmentation.metrics import (
+from logan.segmentation.base import Segmenter
+from logan.segmentation.gaps import SigmaTimeGapSegmenter, TimeGapSegmenter
+from logan.segmentation.metrics import (
     boundary_f1,
     normalized_tokens,
     structural_metrics,
 )
-from mlbeaver.segmentation.pseudo import (
+from logan.segmentation.pseudo import (
     complete_linkage_clusters,
     jaccard_silhouette,
 )
-from mlbeaver.segmentation.voting_experts import VotingExpertsSegmenter
-from mlbeaver.states import StateCatalog
-from mlbeaver.storage import RunStore
+from logan.segmentation.voting_experts import VotingExpertsSegmenter
+from logan.states import StateCatalog
+from logan.storage import RunStore
 
-LOGGER = logging.getLogger("mlbeaver")
+LOGGER = logging.getLogger("logan")
 METHOD_COMPLEXITY = {"time_gap": 0, "sigma_time_gap": 1, "voting_experts": 2}
 
 
 def configure_logging(path: Path | None) -> logging.Logger:
-    logger = logging.getLogger("mlbeaver")
+    logger = logging.getLogger("logan")
     logger.setLevel(logging.INFO)
     logger.propagate = False
     for handler in logger.handlers:

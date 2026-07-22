@@ -17,9 +17,9 @@ from IPython.core.interactiveshell import InteractiveShell
 from IPython.utils.capture import capture_output
 from scipy import sparse
 
-from mlbeaver.config import ExperimentConfig
-from mlbeaver.domain import IncidentKey
-from mlbeaver.representations import RepresentationMatrices
+from logan.config import ExperimentConfig
+from logan.domain import IncidentKey
+from logan.representations import RepresentationMatrices
 
 
 def _atomic_replace(path: Path, writer: Any) -> None:

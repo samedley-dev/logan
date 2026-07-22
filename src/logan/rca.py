@@ -10,7 +10,7 @@ from scipy import sparse
 from sklearn.metrics import f1_score
 from sklearn.preprocessing import normalize
 
-from mlbeaver.domain import IncidentKey
+from logan.domain import IncidentKey
 
 
 @dataclass(frozen=True)

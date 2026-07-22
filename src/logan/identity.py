@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Iterable
 
-from mlbeaver.domain import Incident, SegmenterIncident
+from logan.domain import Incident, SegmenterIncident
 
 
 def _update_length_prefixed(digest: object, value: str) -> None:

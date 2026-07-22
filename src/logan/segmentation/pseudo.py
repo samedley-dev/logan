@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from mlbeaver.segmentation.metrics import jaccard_similarity
+from logan.segmentation.metrics import jaccard_similarity
 
 
 @dataclass(frozen=True)

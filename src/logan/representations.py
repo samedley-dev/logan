@@ -11,8 +11,8 @@ from scipy import sparse
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import normalize
 
-from mlbeaver.domain import Incident, IncidentKey, SegmentationResult, StateSequence
-from mlbeaver.states import StateCatalog, event_text
+from logan.domain import Incident, IncidentKey, SegmentationResult, StateSequence
+from logan.states import StateCatalog, event_text
 
 
 class WholeLogTfidf:

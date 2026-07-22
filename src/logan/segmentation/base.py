@@ -6,7 +6,7 @@ from typing import Any
 
 from typing_extensions import Self
 
-from mlbeaver.domain import (
+from logan.domain import (
     Boundary,
     BoundaryProvenance,
     EventOccurrence,

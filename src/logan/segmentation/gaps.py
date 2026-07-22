@@ -8,8 +8,8 @@ from typing import Any
 import numpy as np
 from typing_extensions import Self
 
-from mlbeaver.domain import Boundary, BoundaryProvenance, SegmentationResult, SegmenterIncident
-from mlbeaver.segmentation.base import Segmenter
+from logan.domain import Boundary, BoundaryProvenance, SegmentationResult, SegmenterIncident
+from logan.segmentation.base import Segmenter
 
 
 def consecutive_gaps(incident: SegmenterIncident) -> tuple[float, ...]:
