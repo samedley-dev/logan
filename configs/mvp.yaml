@@ -32,12 +32,12 @@ segmentation:
     - {name: time_gap, threshold_seconds: 30.0}
     - {name: time_gap, threshold_seconds: 60.0}
     - {name: time_gap, threshold_seconds: 120.0}
-    # - {name: time_gap, threshold_seconds: 180.0}
-    # - {name: time_gap, threshold_seconds: 300.0}
-    #- {name: sigma_time_gap, epsilon: 0.0001}
-    #- {name: voting_experts, window_size: 2, minimum_votes: 4}
-    #- {name: voting_experts, window_size: 3, minimum_votes: 3}
-    #- {name: voting_experts, window_size: 4, minimum_votes: 3}
+    - {name: time_gap, threshold_seconds: 180.0}
+    - {name: time_gap, threshold_seconds: 300.0}
+    - {name: sigma_time_gap, epsilon: 0.0001}
+    - {name: voting_experts, window_size: 2, minimum_votes: 4}
+    - {name: voting_experts, window_size: 3, minimum_votes: 3}
+    - {name: voting_experts, window_size: 4, minimum_votes: 3}
 states:
   min_cluster_sizes: [5, 10, 20, 50]
   min_samples: [1, 2, 5]
