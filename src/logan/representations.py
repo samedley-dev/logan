@@ -1,3 +1,14 @@
+"""The four incident representations compared by the protocol.
+
+``r0`` -- ``whole_log_tfidf``   : TF-IDF of the whole log (the baseline);
+``r1`` -- ``event_pooling``     : average pooling over the event TF-IDF vectors;
+``r2`` -- ``state_histogram``   : the share of each state in the log;
+``r3`` -- ``state_tfidf``       : TF-IDF over states.
+
+The method is considered to work when at least one of ``r1, r2, r3`` beats ``r0``.
+No further representations are built: the comparison set ``R1`` is exactly these three.
+"""
+
 from __future__ import annotations
 
 import json
@@ -5,6 +16,7 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy import sparse
@@ -12,10 +24,19 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import normalize
 
 from logan.domain import Incident, IncidentKey, SegmentationResult, StateSequence
-from logan.states import StateCatalog, event_text
+from logan.events import event_text
+
+if TYPE_CHECKING:  # pragma: no cover - import cycle only matters for type checking
+    from logan.states import StateCatalog
+
+BASELINE_REPRESENTATION = "whole_log_tfidf"
+ALTERNATIVE_REPRESENTATIONS = ("event_pooling", "state_histogram", "state_tfidf")
+ALL_REPRESENTATIONS = (BASELINE_REPRESENTATION, *ALTERNATIVE_REPRESENTATIONS)
 
 
 class WholeLogTfidf:
+    """``r0``: one TF-IDF vector per incident, built from the whole message stream."""
+
     def __init__(self, ngram_max: int = 2):
         self.vectorizer = TfidfVectorizer(
             lowercase=False,
@@ -28,7 +49,7 @@ class WholeLogTfidf:
 
     @staticmethod
     def _documents(incidents: Sequence[Incident]) -> list[str]:
-        return ["\n".join(incident.drain_messages) for incident in incidents]
+        return ["\n".join(incident.messages) for incident in incidents]
 
     def fit(self, incidents: Sequence[Incident]) -> WholeLogTfidf:
         self.vectorizer.fit(self._documents(incidents))
@@ -42,6 +63,17 @@ class WholeLogTfidf:
 
 
 class StateRepresentation:
+    """``r2`` and ``r3``: state frequencies and TF-IDF over states.
+
+    ``tf_ic = n_ic / J_i``,
+    ``idf_c = log((N + 1) / (1 + df_c)) + 1``,
+    ``v_i = (tf_ic * idf_c)_c``,
+    ``r_i = v_i / ||v_i||_2``.
+
+    ``idf_c`` is estimated on the historical incidents once and then reused unchanged
+    for new logs.
+    """
+
     def __init__(self, state_count: int):
         if state_count < 3:
             raise ValueError("state representation requires UNKNOWN and at least two states")
@@ -63,6 +95,7 @@ class StateRepresentation:
         return self
 
     def state_histogram(self, sequences: Sequence[StateSequence]) -> sparse.csr_matrix:
+        """``r2``: ``n_ic / J_i`` without IDF weighting."""
         rows: list[int] = []
         columns: list[int] = []
         values: list[float] = []
@@ -81,68 +114,21 @@ class StateRepresentation:
         )
 
     def state_matrix(self, sequences: Sequence[StateSequence]) -> sparse.csr_matrix:
+        """``r3``: the L2-normalised TF-IDF vector over states."""
         if not self.fitted:
             raise RuntimeError("state representation has not been fitted")
         weighted = self.state_histogram(sequences).multiply(self.idf)
-        return normalize(weighted, norm="l2", copy=False).tocsr()
+        return normalize(sparse.csr_matrix(weighted), norm="l2", copy=False).tocsr()
 
-    def transition_matrix(self, sequences: Sequence[StateSequence]) -> sparse.csr_matrix:
-        rows: list[int] = []
-        columns: list[int] = []
-        values: list[float] = []
-        for row, sequence in enumerate(sequences):
-            denominator = max(1, len(sequence.states) - 1)
-            counts = Counter(zip(sequence.states[:-1], sequence.states[1:], strict=False))
-            for (left, right), count in counts.items():
-                if not 0 <= left < self.state_count or not 0 <= right < self.state_count:
-                    raise ValueError("transition outside fixed catalog layout")
-                rows.append(row)
-                columns.append(int(left) * self.state_count + int(right))
-                values.append(count / denominator)
-        return sparse.csr_matrix(
-            (values, (rows, columns)),
-            shape=(len(sequences), self.state_count**2),
-            dtype=np.float64,
-        )
-
-    @staticmethod
-    def combine(
-        states: sparse.spmatrix,
-        transitions: sparse.spmatrix,
-        transition_weight: float,
-    ) -> sparse.csr_matrix:
-        if states.shape[0] != transitions.shape[0]:
-            raise ValueError("state and transition blocks must align")
-        if transition_weight < 0 or not np.isfinite(transition_weight):
-            raise ValueError("transition weight must be finite and nonnegative")
-        combined = sparse.hstack(
-            [states, transitions * transition_weight], format="csr", dtype=np.float64
-        )
-        combined = normalize(combined, norm="l2", copy=False).tocsr()
-        combined.eliminate_zeros()
-        return combined
-
-    def transform(
-        self, sequences: Sequence[StateSequence], transition_weight: float = 0.5
-    ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
-        states = self.state_matrix(sequences)
-        transitions = self.transition_matrix(sequences)
-        return states, self.combine(states, transitions, transition_weight)
-
-    def transform_prefix(
-        self, states: Sequence[int], transition_weight: float = 0.5
-    ) -> sparse.csr_matrix:
+    def transform_prefix(self, states: Sequence[int]) -> sparse.csr_matrix:
+        """``r3`` for a partially observed incident, used by the online alert."""
         sequence = StateSequence(
             IncidentKey("__query__", "__prefix__"),
             tuple(map(int, states)),
             tuple(0.0 for _ in states),
             tuple(0.0 for _ in states),
         )
-        return self.combine(
-            self.state_matrix([sequence]),
-            self.transition_matrix([sequence]),
-            transition_weight,
-        )
+        return self.state_matrix([sequence])
 
     def save_layout(self, path: Path) -> None:
         path.write_text(
@@ -166,43 +152,27 @@ class StateRepresentation:
 
 
 def event_pooling(
-    catalog: StateCatalog,
+    catalog: "StateCatalog",
     incidents: Sequence[Incident],
     segmentations: Sequence[SegmentationResult],
 ) -> sparse.csr_matrix:
+    """``r1``: the average of the event TF-IDF vectors of one incident."""
     if catalog.vectorizer is None:
         raise RuntimeError("event pooling requires a frozen event vectorizer")
     rows: list[sparse.csr_matrix] = []
+    width = len(catalog.vectorizer.vocabulary_)
     for incident, segmentation in zip(incidents, segmentations, strict=True):
         texts = [
             event_text(incident, occurrence.start_idx, occurrence.end_idx)
             for occurrence in segmentation.occurrences
         ]
         if not texts:
-            rows.append(sparse.csr_matrix((1, len(catalog.vectorizer.vocabulary_))))
+            rows.append(sparse.csr_matrix((1, width)))
             continue
         vectors = catalog.vectorizer.transform(texts).tocsr()
         pooled = sparse.csr_matrix(vectors.mean(axis=0))
         rows.append(normalize(pooled, norm="l2", copy=False).tocsr())
     return sparse.vstack(rows, format="csr")
-
-
-def shuffled_sequences(sequences: Sequence[StateSequence], seed: int) -> tuple[StateSequence, ...]:
-    rng = np.random.default_rng(seed)
-    shuffled: list[StateSequence] = []
-    for sequence in sequences:
-        values = np.asarray(sequence.states, dtype=np.int64)
-        permutation = rng.permutation(len(values))
-        shuffled.append(
-            StateSequence(
-                sequence.key,
-                tuple(int(value) for value in values[permutation]),
-                sequence.durations,
-                sequence.gaps,
-                sequence.exact_signatures,
-            )
-        )
-    return tuple(shuffled)
 
 
 @dataclass(frozen=True)
@@ -212,8 +182,6 @@ class RepresentationMatrices:
     event_pooling: sparse.csr_matrix
     state_histogram: sparse.csr_matrix
     state_tfidf: sparse.csr_matrix
-    state_tfidf_transitions: sparse.csr_matrix
-    shuffle_control: sparse.csr_matrix
 
     def by_name(self, name: str) -> sparse.csr_matrix:
         allowed = {
@@ -221,8 +189,6 @@ class RepresentationMatrices:
             "event_pooling": self.event_pooling,
             "state_histogram": self.state_histogram,
             "state_tfidf": self.state_tfidf,
-            "state_tfidf_transitions": self.state_tfidf_transitions,
-            "shuffle_control": self.shuffle_control,
         }
         if name not in allowed:
             raise KeyError(f"unknown incident representation: {name}")
@@ -235,20 +201,12 @@ def build_representation_bundle(
     sequences: Sequence[StateSequence],
     whole: WholeLogTfidf,
     state: StateRepresentation,
-    catalog: StateCatalog,
-    transition_weight: float,
-    shuffle_seed: int,
+    catalog: "StateCatalog",
 ) -> RepresentationMatrices:
-    state_tfidf = state.state_matrix(sequences)
-    transitions = state.transition_matrix(sequences)
-    shuffled = shuffled_sequences(sequences, shuffle_seed)
-    shuffled_transitions = state.transition_matrix(shuffled)
     return RepresentationMatrices(
         tuple(incident.key for incident in incidents),
         whole.transform(incidents),
         event_pooling(catalog, incidents, segmentations),
         state.state_histogram(sequences),
-        state_tfidf,
-        state.combine(state_tfidf, transitions, transition_weight),
-        state.combine(state_tfidf, shuffled_transitions, transition_weight),
+        state.state_matrix(sequences),
     )

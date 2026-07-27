@@ -21,6 +21,7 @@ from sklearn.preprocessing import normalize
 
 from logan.config import StateConfig
 from logan.domain import EventOccurrence, Incident, SegmentationResult, StateSequence
+from logan.events import event_text
 from logan.identity import exact_event_signature
 
 UNKNOWN_STATE = 0
@@ -30,18 +31,6 @@ STATE_ASSIGNMENT_SEMANTICS = "frozen-hdbscan-approximate-predict-v3"
 
 def event_signature(incident: Incident, start_idx: int, end_idx: int) -> str:
     return exact_event_signature(incident, start_idx, end_idx)
-
-
-def signature_hash(signature: str) -> str:
-    if len(signature) != 64 or any(value not in "0123456789abcdef" for value in signature):
-        raise ValueError("invalid exact event signature")
-    return signature
-
-
-def event_text(incident: Incident, start_idx: int, end_idx: int) -> str:
-    return "\n".join(incident.drain_messages[start_idx:end_idx])
-
-
 @dataclass(frozen=True)
 class UniqueEvent:
     signature: str
@@ -70,6 +59,7 @@ def select_catalog_candidate(
 ) -> dict[str, Any]:
     valid = [row for row in rows if bool(row["valid"])]
     if not valid:
+        print(rows)
         raise ValueError("all HDBSCAN configurations failed state-catalog guardrails")
     best_silhouette = max(float(row["silhouette"]) for row in valid)
     near_silhouette = [
@@ -394,6 +384,8 @@ class StateCatalog:
             durations: list[float] = []
             gaps: list[float] = []
             signatures: list[str] = []
+            starts: list[pd.Timestamp] = []
+            finishes: list[pd.Timestamp] = []
             previous_end: pd.Timestamp | None = None
             for occurrence, signature in events:
                 start = incident.timestamps[occurrence.start_idx]
@@ -407,6 +399,8 @@ class StateCatalog:
                 durations.append(duration)
                 gaps.append(gap)
                 signatures.append(signature)
+                starts.append(start)
+                finishes.append(end)
                 if include_rows:
                     rows.append(
                         {
@@ -429,7 +423,13 @@ class StateCatalog:
                     )
                 previous_end = end
             sequence = StateSequence(
-                incident.key, tuple(states), tuple(durations), tuple(gaps), tuple(signatures)
+                incident.key,
+                tuple(states),
+                tuple(durations),
+                tuple(gaps),
+                tuple(signatures),
+                tuple(starts),
+                tuple(finishes),
             )
             sequence.validate()
             sequences.append(sequence)
@@ -485,3 +485,4 @@ class StateCatalog:
         result.state_layout_fingerprint = str(payload["state_layout_fingerprint"])
         result._fitted = True
         return result
+

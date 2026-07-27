@@ -44,6 +44,11 @@ class Incident:
     segmenter_atomic_ids: np.ndarray
 
     @property
+    def messages(self) -> tuple[str, ...]:
+        """Canonical message stream from ``Content`` of the selected source layout."""
+        return self.content
+
+    @property
     def atomic_ids(self) -> np.ndarray:
         """Backward-compatible view of fold-local segmenter symbols.
 
@@ -78,6 +83,7 @@ class Incident:
             self.key,
             self.timestamps,
             self.original_positions,
+            self.content,
             self.drain_messages,
             self.drain_templates,
             self.segmenter_atomic_ids,
@@ -91,11 +97,17 @@ class SegmenterIncident:
     key: IncidentKey
     timestamps: tuple[pd.Timestamp, ...]
     original_positions: tuple[int, ...]
+    content: tuple[str, ...]
     drain_messages: tuple[str, ...]
     drain_templates: tuple[str, ...]
     segmenter_atomic_ids: np.ndarray
     timestamp_ns: np.ndarray
     gaps_seconds: np.ndarray
+
+    @property
+    def messages(self) -> tuple[str, ...]:
+        """Canonical message stream from ``Content`` of the selected source layout."""
+        return self.content
 
     @property
     def n_messages(self) -> int:
@@ -168,11 +180,16 @@ class StateSequence:
     durations: tuple[float, ...]
     gaps: tuple[float, ...]
     exact_signatures: tuple[str, ...] = ()
+    start_timestamps: tuple[pd.Timestamp, ...] = ()
+    finish_timestamps: tuple[pd.Timestamp, ...] = ()
 
     def validate(self) -> None:
         if not (len(self.states) == len(self.durations) == len(self.gaps)):
             raise ValueError("state sequence components do not align")
         if self.exact_signatures and len(self.exact_signatures) != len(self.states):
             raise ValueError("state sequence signatures do not align")
+        for stamps in (self.start_timestamps, self.finish_timestamps):
+            if stamps and len(stamps) != len(self.states):
+                raise ValueError("state sequence timestamps do not align")
         if any(value < 0 for value in (*self.durations, *self.gaps)):
             raise ValueError("negative duration or gap")

@@ -1,217 +1,238 @@
+"""Incident-balanced forecasting baselines over compressed state trajectories."""
+
 from __future__ import annotations
 
-from collections import Counter, defaultdict
-from collections.abc import Iterator, Sequence
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any
 
 import numpy as np
 
-from logan.domain import StateSequence
+from logan.forecasting.dataset import ForecastTrajectory, iter_valid_positions
+
+Context = tuple[int, ...]
 
 
-class StateForecaster(Protocol):
-    state_count: int
+def _weighted_median(values: Sequence[tuple[float, float]], fallback: float = 0.0) -> float:
+    if not values:
+        return fallback
+    ordered = sorted(values)
+    total = sum(weight for _value, weight in ordered)
+    threshold = total / 2.0
+    cumulative = 0.0
+    for value, weight in ordered:
+        cumulative += weight
+        if cumulative >= threshold:
+            return float(value)
+    return float(ordered[-1][0])
 
-    def probabilities(self, history: Sequence[int]) -> np.ndarray: ...
+
+def _probabilities(counts: np.ndarray | Mapping[int, float], fallback: np.ndarray) -> np.ndarray:
+    if isinstance(counts, np.ndarray):
+        total = float(counts.sum())
+        if total <= 0:
+            return fallback.copy()
+        return counts / total
+    total = float(sum(counts.values()))
+    if total <= 0:
+        return fallback.copy()
+    result = np.zeros_like(fallback)
+    for state, count in counts.items():
+        result[int(state)] = float(count) / total
+    return result
 
 
-class UniformForecaster:
-    def __init__(self, state_count: int):
+@dataclass(frozen=True)
+class BaselinePrediction:
+    probabilities: np.ndarray
+    delta_seconds: float
+
+
+class ForecastBaselines:
+    """Most-frequent, first-order Markov, and suffix state n-gram models."""
+
+    model_names = ("most_frequent", "markov", "state_ngram")
+
+    def __init__(self, state_count: int, ngram_order: int = 3, unknown_state: int = 0):
+        if state_count <= 1:
+            raise ValueError("forecasting requires at least one known state")
+        if ngram_order < 1:
+            raise ValueError("ngram_order must be positive")
         self.state_count = state_count
+        self.ngram_order = ngram_order
+        self.unknown_state = unknown_state
+        self.global_counts = np.zeros(state_count, dtype=np.float64)
+        self.markov_counts: dict[int, dict[int, float]] = {}
+        self.ngram_counts: dict[Context, dict[int, float]] = {}
+        self.global_time = 0.0
+        self.markov_time: dict[int, float] = {}
+        self.ngram_time: dict[Context, float] = {}
+        self._fitted = False
 
-    def fit(self, sequences: Sequence[StateSequence]) -> UniformForecaster:
-        del sequences
-        return self
+    def fit(self, trajectories: Sequence[ForecastTrajectory]) -> ForecastBaselines:
+        markov_counts: defaultdict[int, dict[int, float]] = defaultdict(dict)
+        ngram_counts: defaultdict[Context, dict[int, float]] = defaultdict(dict)
+        global_times: list[tuple[float, float]] = []
+        markov_times: defaultdict[int, list[tuple[float, float]]] = defaultdict(list)
+        ngram_times: defaultdict[Context, list[tuple[float, float]]] = defaultdict(list)
 
-    def probabilities(self, history: Sequence[int]) -> np.ndarray:
-        del history
-        return np.full(self.state_count, 1.0 / self.state_count, dtype=np.float64)
+        for trajectory in trajectories:
+            if trajectory.target_count == 0:
+                continue
+            incident_weight = 1.0 / trajectory.target_count
+            for position, target, delta in iter_valid_positions(trajectory):
+                if target == self.unknown_state:
+                    raise ValueError("UNKNOWN_STATE cannot be a forecasting target")
+                self.global_counts[target] += incident_weight
+                current = int(trajectory.states[position])
+                markov_counts[current][target] = (
+                    markov_counts[current].get(target, 0.0) + incident_weight
+                )
+                global_times.append((delta, incident_weight))
+                markov_times[current].append((delta, incident_weight))
+                maximum_order = min(self.ngram_order, position + 1)
+                for order in range(1, maximum_order + 1):
+                    context = tuple(
+                        int(value)
+                        for value in trajectory.states[position - order + 1 : position + 1]
+                    )
+                    ngram_counts[context][target] = (
+                        ngram_counts[context].get(target, 0.0) + incident_weight
+                    )
+                    ngram_times[context].append((delta, incident_weight))
 
-
-class UnigramForecaster:
-    def __init__(self, state_count: int, alpha: float = 1.0):
-        self.state_count = state_count
-        self.alpha = alpha
-        self.counts = np.zeros(state_count, dtype=np.float64)
-
-    def fit(self, sequences: Sequence[StateSequence]) -> UnigramForecaster:
-        for sequence in sequences:
-            for target in sequence.states[1:]:
-                self.counts[target] += 1
-        return self
-
-    def probabilities(self, history: Sequence[int]) -> np.ndarray:
-        del history
-        return (self.counts + self.alpha) / (self.counts.sum() + self.alpha * self.state_count)
-
-    def state(self) -> dict[str, object]:
-        return {
-            "state_count": self.state_count,
-            "alpha": self.alpha,
-            "counts": self.counts.tolist(),
+        if float(self.global_counts.sum()) <= 0:
+            raise ValueError("baselines have no known next-state targets")
+        self.global_counts[self.unknown_state] = 0.0
+        self.markov_counts = dict(markov_counts)
+        self.ngram_counts = dict(ngram_counts)
+        self.global_time = _weighted_median(global_times)
+        self.markov_time = {
+            state: _weighted_median(values, self.global_time)
+            for state, values in markov_times.items()
         }
-
-
-class PersistenceForecaster:
-    def __init__(self, state_count: int, epsilon: float = 1e-6):
-        self.state_count = state_count
-        self.epsilon = epsilon
-
-    def fit(self, sequences: Sequence[StateSequence]) -> PersistenceForecaster:
-        del sequences
-        return self
-
-    def probabilities(self, history: Sequence[int]) -> np.ndarray:
-        if not history:
-            return np.full(self.state_count, 1.0 / self.state_count, dtype=np.float64)
-        values = np.full(self.state_count, self.epsilon, dtype=np.float64)
-        values[int(history[-1])] = 1.0
-        return values / values.sum()
-
-
-class MarkovForecaster:
-    def __init__(self, state_count: int, alpha: float = 1.0):
-        self.state_count = state_count
-        self.alpha = alpha
-        self.counts = np.zeros((state_count, state_count), dtype=np.float64)
-        self.unigram = np.zeros(state_count, dtype=np.float64)
-
-    def fit(self, sequences: Sequence[StateSequence]) -> MarkovForecaster:
-        for sequence in sequences:
-            for state in sequence.states:
-                self.unigram[state] += 1
-            for left, right in zip(sequence.states[:-1], sequence.states[1:], strict=False):
-                self.counts[left, right] += 1
-        return self
-
-    def probabilities(self, history: Sequence[int]) -> np.ndarray:
-        counts = self.counts[int(history[-1])] if history else self.unigram
-        return (counts + self.alpha) / (counts.sum() + self.alpha * self.state_count)
-
-    def state(self) -> dict[str, object]:
-        return {
-            "state_count": self.state_count,
-            "alpha": self.alpha,
-            "counts": self.counts.tolist(),
-            "unigram": self.unigram.tolist(),
+        self.ngram_time = {
+            context: _weighted_median(values, self.markov_time.get(context[-1], self.global_time))
+            for context, values in ngram_times.items()
         }
-
-
-class StateNGramForecaster:
-    def __init__(self, state_count: int, order: int = 3, alpha: float = 1.0):
-        if order < 2:
-            raise ValueError("state n-gram order must be at least two")
-        self.state_count = state_count
-        self.order = order
-        self.alpha = alpha
-        self.context_counts: dict[tuple[int, ...], Counter[int]] = defaultdict(Counter)
-
-    def fit(self, sequences: Sequence[StateSequence]) -> StateNGramForecaster:
-        for sequence in sequences:
-            for target_index in range(1, len(sequence.states)):
-                target = sequence.states[target_index]
-                self.context_counts[()][target] += 1
-                for length in range(1, min(self.order - 1, target_index) + 1):
-                    context = tuple(sequence.states[target_index - length : target_index])
-                    self.context_counts[context][target] += 1
+        self._fitted = True
         return self
 
-    def probabilities(self, history: Sequence[int]) -> np.ndarray:
-        maximum = min(self.order - 1, len(history))
-        context: tuple[int, ...] = ()
-        for length in range(maximum, 0, -1):
-            candidate = tuple(int(value) for value in history[-length:])
-            if candidate in self.context_counts:
-                context = candidate
-                break
-        counts = self.context_counts.get(context, Counter())
-        values = np.asarray(
-            [counts.get(state, 0) for state in range(self.state_count)], dtype=np.float64
+    @property
+    def global_probabilities(self) -> np.ndarray:
+        result = _probabilities(
+            self.global_counts, np.full(self.state_count, 1.0 / self.state_count)
         )
-        return (values + self.alpha) / (values.sum() + self.alpha * self.state_count)
+        result[self.unknown_state] = 0.0
+        return result / result.sum()
 
-    def state(self) -> dict[str, object]:
-        return {
-            "state_count": self.state_count,
-            "order": self.order,
-            "alpha": self.alpha,
-            "contexts": {
-                ",".join(map(str, context)): {
-                    str(state): int(count) for state, count in counts.items()
+    def predict(self, model_name: str, history: Sequence[int]) -> BaselinePrediction:
+        if not self._fitted:
+            raise RuntimeError("forecast baselines have not been fitted")
+        if len(history) == 0:
+            raise ValueError("forecasting requires non-empty state history")
+        fallback = self.global_probabilities
+        if model_name == "most_frequent":
+            return BaselinePrediction(fallback, self.global_time)
+        current = int(history[-1])
+        markov_probability = _probabilities(
+            self.markov_counts.get(current, {}),
+            fallback,
+        )
+        if model_name == "markov":
+            return BaselinePrediction(
+                markov_probability,
+                self.markov_time.get(current, self.global_time),
+            )
+        if model_name != "state_ngram":
+            raise ValueError(f"unknown forecasting baseline: {model_name}")
+        for order in range(min(self.ngram_order, len(history)), 0, -1):
+            context = tuple(int(value) for value in history[-order:])
+            if context in self.ngram_counts:
+                return BaselinePrediction(
+                    _probabilities(self.ngram_counts[context], markov_probability),
+                    self.ngram_time.get(context, self.markov_time.get(current, self.global_time)),
+                )
+        return BaselinePrediction(
+            markov_probability, self.markov_time.get(current, self.global_time)
+        )
+
+    def artifact(self) -> dict[str, object]:
+        if not self._fitted:
+            raise RuntimeError("forecast baselines have not been fitted")
+
+        def sparse_counts(
+            values: Mapping[Any, Mapping[int, float]],
+        ) -> dict[str, dict[str, float]]:
+            return {
+                repr(key): {
+                    str(index): float(count) for index, count in counts.items() if count > 0
                 }
-                for context, counts in self.context_counts.items()
+                for key, counts in values.items()
+            }
+
+        return {
+            "schema_version": 1,
+            "state_count": self.state_count,
+            "unknown_state_id": self.unknown_state,
+            "ngram_order": self.ngram_order,
+            "global_counts": self.global_counts.tolist(),
+            "global_time_median_seconds": self.global_time,
+            "markov_counts": sparse_counts(self.markov_counts),
+            "markov_time_median_seconds": {
+                str(key): value for key, value in self.markov_time.items()
             },
+            "ngram_counts": sparse_counts(self.ngram_counts),
+            "ngram_time_median_seconds": {
+                repr(key): value for key, value in self.ngram_time.items()
+            },
+            "aggregation": "each incident contributes total weight one",
         }
 
 
 def baseline_predictions(
-    model: StateForecaster,
-    sequences: Sequence[StateSequence],
-    model_name: str,
-    chunk_size: int,
+    fitted: ForecastBaselines,
+    trajectories: Sequence[ForecastTrajectory],
 ) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
-    for chunk in iter_baseline_chunks(model, sequences, model_name, chunk_size=chunk_size):
-        dataset_id, incident_id = chunk.key.split("::", maxsplit=1)
-        for offset, probabilities in enumerate(chunk.probabilities):
-            rows.append(
-                {
+    for trajectory in trajectories:
+        dataset_id, incident_id = trajectory.key.split("::", maxsplit=1)
+        for position, target, delta in iter_valid_positions(trajectory):
+            for model_name in fitted.model_names:
+                prediction = fitted.predict(
+                    model_name,
+                    [int(value) for value in trajectory.states[: position + 1]],
+                )
+                probability = prediction.probabilities
+                predicted_state = int(probability.argmax())
+                row: dict[str, object] = {
                     "dataset_id": dataset_id,
                     "incident_id": incident_id,
-                    "prefix_length": chunk.prefix_start + offset,
+                    "compressed_position": position,
+                    "prefix_length": position + 1,
+                    "raw_prefix_length": int(trajectory.raw_start_indices[position]) + 1,
+                    "current_state": int(trajectory.states[position]),
                     "model": model_name,
-                    "true_next_state": int(chunk.targets[offset]),
-                    "predicted_next_state": int(np.argmax(probabilities)),
-                    "confidence": float(probabilities.max()),
-                    "probabilities": probabilities.tolist(),
+                    "true_next_state": target,
+                    "predicted_next_state": predicted_state,
+                    "predicted_state_probability": float(probability[predicted_state]),
+                    "true_state_probability": float(probability[target]),
+                    "true_delta_seconds": delta,
+                    "predicted_delta_seconds": prediction.delta_seconds,
+                    "predicted_log_delay": float(np.log1p(prediction.delta_seconds)),
+                    "probabilities": probability.tolist(),
                 }
-            )
+                if trajectory.run_finish_timestamps:
+                    finish = trajectory.run_finish_timestamps[position]
+                    row["current_event_finish"] = finish
+                    row["predicted_next_start"] = finish + np.timedelta64(
+                        int(round(prediction.delta_seconds * 1_000_000)), "us"
+                    )
+                    row["time_status"] = "materialized"
+                else:
+                    row["current_event_finish"] = None
+                    row["predicted_next_start"] = None
+                    row["time_status"] = "awaiting_current_event_finish"
+                rows.append(row)
     return rows
-
-
-@dataclass(frozen=True)
-class BaselineChunk:
-    key: str
-    prefix_start: int
-    probabilities: np.ndarray
-    targets: np.ndarray
-
-
-def iter_baseline_chunks(
-    model: StateForecaster,
-    sequences: Sequence[StateSequence],
-    model_name: str,
-    chunk_size: int,
-) -> Iterator[BaselineChunk]:
-    del model_name
-    for sequence in sequences:
-        target_count = len(sequence.states) - 1
-        for start in range(0, target_count, chunk_size):
-            stop = min(start + chunk_size, target_count)
-            if isinstance(model, MarkovForecaster):
-                left = np.asarray(sequence.states[start:stop], dtype=np.int64)
-                counts = model.counts[left]
-                denominator = counts.sum(axis=1, keepdims=True) + model.alpha * model.state_count
-                probabilities = (counts + model.alpha) / denominator
-            elif isinstance(model, StateNGramForecaster):
-                values = []
-                history_size = model.order - 1
-                for index in range(start, stop):
-                    history_start = max(0, index + 1 - history_size)
-                    values.append(model.probabilities(sequence.states[history_start : index + 1]))
-                probabilities = np.asarray(values, dtype=np.float64)
-            else:
-                probabilities = np.asarray(
-                    [
-                        model.probabilities(sequence.states[: index + 1])
-                        for index in range(start, stop)
-                    ],
-                    dtype=np.float64,
-                )
-            yield BaselineChunk(
-                sequence.key.serialized,
-                start + 1,
-                probabilities,
-                np.asarray(sequence.states[start + 1 : stop + 1], dtype=np.int64),
-            )

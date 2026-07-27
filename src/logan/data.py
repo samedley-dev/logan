@@ -25,6 +25,8 @@ NATIVE_COLUMNS = {
     "parameters": "Parameters",
 }
 CANONICAL_COLUMNS = tuple(NATIVE_COLUMNS)
+CORE_COLUMNS = ("timestamp", "original_position", "content")
+TEXT_COLUMNS = ("content", "drain_message", "drain_template")
 
 
 @dataclass(frozen=True)
@@ -44,24 +46,11 @@ class Discovery:
     excluded_root_cause_incidents: int
     total_rows: int
 
-    def source_by_key(self) -> dict[IncidentKey, IncidentSource]:
-        return {source.key: source for source in self.selected}
-
-
-class FoldAssignment(TypedDict):
-    fold: int
-    train: list[str]
-    validation: list[str]
-
-
 class SplitPayload(TypedDict):
     seed: int
     validation_share: float
-    holdout_share: float
-    holdout_status: str
     train: list[str]
     validation: list[str]
-    holdout: list[str]
     split_hash: str
 
 
@@ -70,7 +59,7 @@ class AtomicEncoder:
         self.token_to_id: dict[str, int] = {}
 
     def fit(self, incidents: Sequence[Incident]) -> AtomicEncoder:
-        tokens = sorted({message for incident in incidents for message in incident.drain_messages})
+        tokens = sorted({message for incident in incidents for message in incident.messages})
         self.token_to_id = {token: index + 1 for index, token in enumerate(tokens)}
         return self
 
@@ -78,10 +67,7 @@ class AtomicEncoder:
         if not self.token_to_id:
             raise RuntimeError("atomic encoder has not been fitted")
         ids = np.fromiter(
-            (
-                self.token_to_id.get(message, UNSEEN_ATOMIC_ID)
-                for message in incident.drain_messages
-            ),
+            (self.token_to_id.get(message, UNSEEN_ATOMIC_ID) for message in incident.messages),
             dtype=np.int64,
             count=incident.n_messages,
         )
@@ -107,6 +93,22 @@ class AtomicEncoder:
         return encoder
 
 
+def _available_column_mapping(columns: Iterable[str]) -> dict[str, str]:
+    available = set(columns)
+    mapping: dict[str, str] = {}
+    for name, native_name in NATIVE_COLUMNS.items():
+        if name in available:
+            mapping[name] = name
+        elif native_name in available:
+            mapping[name] = native_name
+    return mapping
+
+
+def _missing_core_columns(columns: Iterable[str]) -> list[str]:
+    mapping = _available_column_mapping(columns)
+    return sorted(name for name in CORE_COLUMNS if name not in mapping)
+
+
 def _normalise_label(value: object, null_tokens: set[str]) -> str | None:
     if value is None:
         return None
@@ -118,15 +120,16 @@ def discover_messages(config: DataConfig) -> Discovery:
     root = config.logs_dir.resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"logs directory does not exist: {root}")
+    basename = config.incident_parquet_basename
     pattern = re.compile(config.incident_dir_regex)
     priorities = {name: index for index, name in enumerate(config.layout_priority)}
     null_tokens = {token.strip().casefold() for token in config.null_root_cause_tokens}
     excluded_labels = {label.strip().casefold() for label in config.excluded_root_causes}
     grouped: dict[IncidentKey, list[IncidentSource]] = {}
-    for path in sorted(root.rglob("messages.parquet")):
+    for path in sorted(root.rglob(basename)):
         resolved = path.resolve()
         if not resolved.is_file() or not resolved.is_relative_to(root):
-            raise ValueError(f"unsafe or non-file message source: {path}")
+            raise ValueError(f"unsafe or non-file incident source: {path}")
         relative = resolved.relative_to(root)
         if len(relative.parts) < 4:
             continue
@@ -158,7 +161,7 @@ def discover_messages(config: DataConfig) -> Discovery:
         )
         grouped.setdefault(source.key, []).append(source)
     if not grouped:
-        raise ValueError(f"no messages.parquet incidents discovered under {root}")
+        raise ValueError(f"no {basename} incidents discovered under {root}")
     selected: list[IncidentSource] = []
     duplicate_paths: list[str] = []
     excluded_count = 0
@@ -173,15 +176,12 @@ def discover_messages(config: DataConfig) -> Discovery:
         if chosen.root_cause is not None and chosen.root_cause.casefold() in excluded_labels:
             excluded_count += 1
             continue
-        if not (
-            set(CANONICAL_COLUMNS).issubset(chosen.columns)
-            or set(NATIVE_COLUMNS.values()).issubset(chosen.columns)
-        ):
-            missing_native = sorted(set(NATIVE_COLUMNS.values()) - set(chosen.columns))
-            missing_canonical = sorted(set(CANONICAL_COLUMNS) - set(chosen.columns))
+        missing_core = _missing_core_columns(chosen.columns)
+        if missing_core:
             raise ValueError(
-                f"{chosen.path} lacks mandatory fields; native={missing_native}, "
-                f"canonical={missing_canonical}"
+                f"{chosen.path} lacks mandatory fields; missing={missing_core}; "
+                "drain_message, drain_template, and parameters are optional and "
+                "derived from content when absent"
             )
         selected.append(chosen)
         duplicate_paths.extend(str(candidate.path) for candidate in candidates[1:])
@@ -195,12 +195,17 @@ def discover_messages(config: DataConfig) -> Discovery:
 
 def load_incident(source: IncidentSource) -> Incident:
     frame = pd.read_parquet(source.path)
-    mapping = (
-        {name: name for name in CANONICAL_COLUMNS}
-        if set(CANONICAL_COLUMNS).issubset(frame.columns)
-        else NATIVE_COLUMNS
-    )
+    mapping = _available_column_mapping(frame.columns)
+    missing_core = _missing_core_columns(frame.columns)
+    if missing_core:
+        raise ValueError(f"{source.key.serialized} lacks mandatory fields: {missing_core}")
     canonical = pd.DataFrame({name: frame[column] for name, column in mapping.items()})
+    if "drain_message" not in canonical:
+        canonical["drain_message"] = canonical["content"]
+    if "drain_template" not in canonical:
+        canonical["drain_template"] = canonical["drain_message"]
+    if "parameters" not in canonical:
+        canonical["parameters"] = [{} for _ in range(len(canonical))]
     if canonical.empty:
         raise ValueError(f"empty incident: {source.key.serialized}")
     timestamps = pd.to_datetime(canonical["timestamp"], errors="coerce", utc=True, format="mixed")
@@ -216,8 +221,7 @@ def load_incident(source: IncidentSource) -> Incident:
     canonical = canonical.sort_values(
         ["timestamp", "original_position", "_input_order"], kind="mergesort"
     )
-    mandatory_text = ("content", "drain_message", "drain_template")
-    for column in mandatory_text:
+    for column in TEXT_COLUMNS:
         if canonical[column].isna().any():
             raise ValueError(f"{source.key.serialized} has null {column}")
         canonical[column] = canonical[column].astype(str)
@@ -260,40 +264,33 @@ def load_incidents(
 
 def make_splits(config: ExperimentConfig, discovery: Discovery) -> SplitPayload:
     keys = np.asarray(sorted(source.key.serialized for source in discovery.selected), dtype=object)
-    if len(keys) < 3:
-        raise ValueError("at least three incidents are required for train/validation/holdout")
+    if len(keys) < 2:
+        raise ValueError("at least two incidents are required for train/validation")
     rng = np.random.default_rng(config.run.seed)
     shuffled = keys[rng.permutation(len(keys))]
-    holdout_size = max(1, int(round(len(keys) * config.split.holdout_share)))
     validation_size = max(1, int(round(len(keys) * config.split.validation_share)))
-    if holdout_size + validation_size >= len(keys):
+    if validation_size >= len(keys):
         raise ValueError("configured split leaves no training incidents")
-    holdout = sorted(str(value) for value in shuffled[:holdout_size])
-    validation = sorted(
-        str(value) for value in shuffled[holdout_size : holdout_size + validation_size]
-    )
-    train = sorted(str(value) for value in shuffled[holdout_size + validation_size :])
+    validation = sorted(str(value) for value in shuffled[:validation_size])
+    train = sorted(str(value) for value in shuffled[validation_size:])
     import hashlib
 
-    payload = {"train": train, "validation": validation, "holdout": holdout}
+    payload = {"train": train, "validation": validation}
     split_hash = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     return {
         "seed": config.run.seed,
         "validation_share": config.split.validation_share,
-        "holdout_share": config.split.holdout_share,
-        "holdout_status": config.split.holdout_status,
         "train": train,
         "validation": validation,
-        "holdout": holdout,
         "split_hash": split_hash,
     }
 
 
 def data_quality_payload(discovery: Discovery, config: ExperimentConfig) -> dict[str, object]:
     return {
-        "messages_basename": "messages.parquet",
+        "incident_parquet_basename": config.data.incident_parquet_basename,
         "selected_incidents": len(discovery.selected),
         "total_message_rows": discovery.total_rows,
         "duplicate_sources_ignored": list(discovery.duplicate_paths),
@@ -301,10 +298,6 @@ def data_quality_payload(discovery: Discovery, config: ExperimentConfig) -> dict
         "excluded_root_causes": config.data.excluded_root_causes,
         "layout_priority": config.data.layout_priority,
         "null_root_cause_tokens": config.data.null_root_cause_tokens,
-        "root_cause_usage": "Normal corpus exclusion, then retrieval_and_rca_evaluation_only",
+        "root_cause_usage": "configured exclusion, then retrieval and RCA evaluation only",
         "source_files_modified": False,
     }
-
-
-def write_encoder(path: Path, encoder: AtomicEncoder) -> None:
-    path.write_text(json.dumps(encoder.state(), sort_keys=True), encoding="utf-8")

@@ -29,39 +29,39 @@ class ProgressConfig(StrictModel):
 
 class DataConfig(StrictModel):
     logs_dir: Path
+    incident_parquet_basename: str = "tatlin-health.parquet"
     include_datasets: list[str] = Field(min_length=1)
     layout_priority: list[str] = Field(min_length=1)
     incident_dir_regex: str
     null_root_cause_tokens: list[str]
     excluded_root_causes: list[str] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def validate_incident_parquet_basename(self) -> DataConfig:
+        basename = Path(self.incident_parquet_basename)
+        if basename.name != self.incident_parquet_basename:
+            raise ValueError("incident_parquet_basename must be a basename, not a path")
+        if basename.suffix.casefold() != ".parquet":
+            raise ValueError("incident_parquet_basename must name a .parquet file")
+        return self
+
 
 class SplitConfig(StrictModel):
-    validation_share: float = Field(gt=0.0, lt=0.5)
-    holdout_share: float = Field(gt=0.0, lt=0.5)
-    holdout_status: Literal["untouched_holdout", "observed_pilot_holdout"] = (
-        "observed_pilot_holdout"
-    )
-
-    @model_validator(mode="after")
-    def validate_shares(self) -> SplitConfig:
-        if self.validation_share + self.holdout_share >= 1.0:
-            raise ValueError("validation and holdout shares leave no training incidents")
-        return self
+    validation_share: float = Field(gt=0.0, lt=1.0)
 
 
 class SegmenterCandidate(StrictModel):
     name: SegmenterName
     threshold_seconds: float | None = Field(default=None, gt=0.0)
-    epsilon: float | None = Field(default=None, ge=0.0)
     window_size: int | None = Field(default=None, ge=2)
     minimum_votes: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def validate_parameters(self) -> SegmenterCandidate:
-        required = {
+        # the adaptive rule is fully specified by the two-sigma law and has no knobs
+        required: set[str] = {
             "time_gap": {"threshold_seconds"},
-            "sigma_time_gap": {"epsilon"},
+            "sigma_time_gap": set(),
             "voting_experts": {"window_size", "minimum_votes"},
         }[self.name]
         values = self.model_dump(exclude={"name"})
@@ -106,15 +106,19 @@ class PseudoClusterConfig(StrictModel):
     strict_threshold: Literal[True] = True
     block_size: int = Field(default=512, ge=16)
 
-    @model_validator(mode="after")
-    def validate_normative_threshold(self) -> PseudoClusterConfig:
-        if self.jaccard_threshold != 0.6:
-            raise ValueError("protocol v3 fixes the Jaccard threshold at 0.6")
-        return self
-
 
 class SegmentationValidityConfig(StrictModel):
+    """The four degeneracy guards applied before a threshold candidate is ranked.
+
+    A candidate is discarded when almost every log stays a single event, when almost
+    every message becomes its own event, when the share of one-message events is too
+    large, or when too few logs contain several events.
+    """
+
+    maximum_single_event_incident_share: float = Field(default=0.9, ge=0.0, le=1.0)
+    maximum_boundary_density: float = Field(default=0.9, ge=0.0, le=1.0)
     maximum_singleton_share: float = Field(default=0.1, ge=0.0, le=1.0)
+    minimum_multi_event_fraction: float = Field(default=0.1, ge=0.0, le=1.0)
 
 
 class SegmentationConfig(StrictModel):
@@ -132,7 +136,7 @@ class SegmentationConfig(StrictModel):
     @model_validator(mode="after")
     def validate_candidates(self) -> SegmentationConfig:
         if self.sigma_multiplier != 2.0 or self.sigma_ddof != 1:
-            raise ValueError("protocol v3 fixes sigma multiplier=2 and ddof=1")
+            raise ValueError("the concept fixes sigma multiplier=2 and ddof=1")
         if len(self.candidate_methods) != len(set(self.candidate_methods)):
             raise ValueError("candidate_methods must be unique")
         counts = Counter(candidate.name for candidate in self.candidates)
@@ -177,37 +181,30 @@ class StateConfig(StrictModel):
 
 
 class RCAConfig(StrictModel):
-    retrieval_depth: int = Field(default=5, ge=5)
-    vote_k: list[int] = Field(default_factory=lambda: [1, 3, 5], min_length=1)
-    metric_cutoffs: list[int] = Field(default_factory=lambda: [1, 3, 5], min_length=1)
-    transition_weights: list[float] = Field(
-        default_factory=lambda: [0.0, 0.1, 0.25, 0.5, 0.75, 1.0], min_length=1
-    )
+    retrieval_depth: int = Field(default=5, ge=1)
+    vote_k: int = Field(default=1, ge=1)
     bootstrap_samples: int = Field(ge=10)
     bootstrap_seed: int = 42
     confidence_level: float = Field(default=0.95, gt=0.0, lt=1.0)
-    primary_metric: Literal["nDCG@5"] = "nDCG@5"
+    # Q in the claim max_r Q(r) > Q(r0); accuracy is reported next to it
+    primary_metric: Literal["macro_f1"] = "macro_f1"
 
     @model_validator(mode="after")
     def validate_retrieval(self) -> RCAConfig:
-        if max(self.vote_k) > self.retrieval_depth:
-            raise ValueError("retrieval_depth must cover every vote_k")
-        if any(value < 1 for value in self.metric_cutoffs):
-            raise ValueError("RCA metric cutoffs must be positive")
-        if max(self.metric_cutoffs) > self.retrieval_depth or 5 not in self.metric_cutoffs:
-            raise ValueError("RCA metric cutoffs must fit retrieval_depth and include nDCG@5")
-        if any(not 0.0 <= value <= 1.0 for value in self.transition_weights):
-            raise ValueError("transition weights must lie in [0, 1]")
+        if self.vote_k > self.retrieval_depth:
+            raise ValueError("retrieval_depth must cover vote_k")
         return self
 
 
 class ForecastConfig(StrictModel):
-    ngram_order: int = Field(ge=2)
-    smoothing_alpha: float = Field(gt=0.0)
     device: Literal["auto", "cpu", "cuda"]
     attention_backend: Literal["causal_linear"] = "causal_linear"
     attention_epsilon: float = Field(default=1e-6, gt=0.0)
-    chunk_size: int = Field(default=2048, ge=8)
+    maximum_context_length: int = Field(default=256, ge=2)
+    window_stride: int = Field(default=128, ge=1)
+    maximum_tokens_per_batch: int = Field(default=2048, ge=2)
+    mixed_precision: bool = True
+    state_ngram_order: int = Field(default=3, ge=1)
     d_model: int = Field(ge=4)
     n_heads: int = Field(ge=1)
     n_layers: int = Field(ge=1)
@@ -220,54 +217,32 @@ class ForecastConfig(StrictModel):
     maximum_epochs: int = Field(ge=1)
     early_stopping_patience: int = Field(ge=1)
     gradient_clip: float = Field(gt=0.0)
-    time_hidden_size: int = Field(ge=2)
-    time_learning_rate: float = Field(gt=0.0)
-    time_maximum_epochs: int = Field(ge=1)
-    sigma_min: float = Field(default=1e-4, gt=0.0)
-    interval_level: float = Field(default=0.90, gt=0.0, lt=1.0)
-    mixture_bisection_tolerance: float = Field(default=1e-6, gt=0.0)
-    mixture_bisection_iterations: int = Field(default=100, ge=1)
-    mixture_initial_upper: float = Field(default=1.0, gt=0.0)
-    mixture_sigma_span: float = Field(default=8.0, gt=0.0)
-    mixture_expansion_factor: float = Field(default=2.0, gt=1.0)
+    # lambda in L = -log p(c_{j+1} | H_j) + lambda (z_j - log(1 + dt_j))^2
+    time_loss_weight: float = Field(default=1.0, ge=0.0)
     state_top_k: list[int] = Field(default_factory=lambda: [1, 3, 5], min_length=1)
     prediction_top_k: int = Field(default=5, ge=1)
     probability_floor: float = Field(default=1e-12, gt=0.0, lt=1.0)
     probability_sum_tolerance: float = Field(default=1e-6, gt=0.0)
     rare_state_max_support: int = Field(default=5, ge=1)
-    time_seed: int = 43
-    next_distinct_state_ablation: bool = False
 
     @model_validator(mode="after")
     def validate_forecasting(self) -> ForecastConfig:
         if self.d_model % self.n_heads:
             raise ValueError("d_model must be divisible by n_heads")
+        if self.window_stride > self.maximum_context_length:
+            raise ValueError("window_stride cannot exceed maximum_context_length")
+        if self.maximum_tokens_per_batch < self.maximum_context_length:
+            raise ValueError("maximum_tokens_per_batch must fit at least one maximum-length window")
         if any(value < 1 for value in self.state_top_k):
             raise ValueError("state top-k cutoffs must be positive")
         return self
 
-    @model_validator(mode="after")
-    def validate_heads(self) -> ForecastConfig:
-        if self.d_model % self.n_heads:
-            raise ValueError("d_model must be divisible by n_heads")
-        return self
-
-
-class ProjectedRCAConfig(StrictModel):
-    enabled: bool = False
-    hard_argmax_ablation: bool = True
-
 
 class ArtifactConfig(StrictModel):
-    schema_version: Literal[3] = 3
+    schema_version: Literal[4] = 4
     maximum_file_count: int = Field(default=80, ge=1)
     maximum_total_bytes: int = Field(default=1_073_741_824, ge=1)
     maximum_prediction_bytes: int = Field(default=268_435_456, ge=1)
-
-
-class RuntimeEstimateConfig(StrictModel):
-    full_run_seconds_low: float = Field(ge=0.0)
-    full_run_seconds_high: float = Field(ge=0.0)
 
 
 class ExperimentConfig(StrictModel):
@@ -279,9 +254,7 @@ class ExperimentConfig(StrictModel):
     states: StateConfig
     rca: RCAConfig
     forecasting: ForecastConfig
-    projected_rca: ProjectedRCAConfig = Field(default_factory=ProjectedRCAConfig)
     artifacts: ArtifactConfig = Field(default_factory=ArtifactConfig)
-    runtime_estimate: RuntimeEstimateConfig
     source_path: Path = Field(exclude=True)
 
     @property

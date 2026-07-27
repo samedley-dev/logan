@@ -78,3 +78,5 @@ class Segmenter(ABC):
     @abstractmethod
     def state(self) -> dict[str, Any]:
         raise TypeError("abstract segmenter state")
+
+

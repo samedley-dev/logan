@@ -7,11 +7,10 @@ import typer
 
 from logan.config import load_config
 from logan.pipeline import run_experiment
-from logan.storage import execute_reports
 
 app = typer.Typer(
     name="logan",
-    help="Logan JMLC scientific MVP",
+    help="Root-cause analysis and state forecasting over incident logs.",
     no_args_is_help=True,
     add_completion=False,
 )
@@ -37,59 +36,15 @@ def run(
             help="Replace the configured non-empty run directory after safety checks.",
         ),
     ] = False,
-    dry_run: Annotated[
-        bool,
-        typer.Option(
-            "--dry-run",
-            help="Validate discovery, classes, split feasibility, fit count, and runtime estimate.",
-        ),
-    ] = False,
-    resume_from: Annotated[
-        str | None,
-        typer.Option(
-            "--resume-from",
-            help="Resume a compatible interrupted run from a named checkpoint.",
-        ),
-    ] = None,
 ) -> None:
-    """Run the complete preregistered experiment or its read-only preflight."""
+    """Run the configured experiment."""
     try:
         experiment = load_config(config)
-        result = run_experiment(
-            experiment,
-            overwrite=overwrite,
-            dry_run=dry_run,
-            resume_from=resume_from,
-        )
+        result = run_experiment(experiment, overwrite=overwrite)
     except (FileExistsError, FileNotFoundError, RuntimeError, ValueError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
-    if result is not None:
-        typer.echo(f"run complete: {result}")
-
-
-@app.command()
-def report(
-    run_dir: Annotated[
-        Path,
-        typer.Option(
-            "--run-dir",
-            exists=True,
-            file_okay=False,
-            dir_okay=True,
-            readable=True,
-            help="Completed run directory.",
-        ),
-    ],
-) -> None:
-    """Execute the two artifact-only report notebooks."""
-    try:
-        outputs = execute_reports(run_dir)
-    except (FileNotFoundError, RuntimeError, ValueError) as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-    for output in outputs:
-        typer.echo(f"report complete: {output}")
+    typer.echo(f"run complete: {result}")
 
 
 if __name__ == "__main__":

@@ -4,7 +4,6 @@ import hashlib
 import json
 import logging
 import math
-import re
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -18,12 +17,11 @@ from typing import Any, TypeVar, cast
 import joblib
 import numpy as np
 import pandas as pd
-import yaml
 from safetensors.torch import save_file
 from scipy import sparse
-from sklearn.metrics import f1_score
 from tqdm.auto import tqdm
 
+from logan.answer import answers_for_trajectory
 from logan.config import ExperimentConfig, SegmenterCandidate
 from logan.data import (
     AtomicEncoder,
@@ -33,24 +31,27 @@ from logan.data import (
     make_splits,
 )
 from logan.domain import Incident, SegmentationResult, SegmenterIncident, StateSequence
-from logan.forecasting.baselines import (
-    MarkovForecaster,
-    StateForecaster,
-    StateNGramForecaster,
-    UnigramForecaster,
-    baseline_predictions,
+from logan.forecasting.baselines import ForecastBaselines, baseline_predictions
+from logan.forecasting.dataset import (
+    WindowedForecastDataset,
+    build_forecast_trajectories,
+    trajectory_diagnostics,
 )
 from logan.forecasting.finite import NonFiniteError
-from logan.forecasting.time_model import time_predictions, train_time_head
+from logan.forecasting.metrics import forecasting_metrics as balanced_forecasting_metrics
 from logan.forecasting.transformer import train_transformer, transformer_predictions
 from logan.identity import exact_event_signature
-from logan.projected_rca import run_projected_rca
 from logan.rca import (
+    DECISIVE_METRIC,
+    QUALITY_METRICS,
     CosineKNNRCA,
     evaluate_rca,
-    paired_bootstrap_difference,
+    paired_bootstrap_quality,
 )
 from logan.representations import (
+    ALL_REPRESENTATIONS,
+    ALTERNATIVE_REPRESENTATIONS,
+    BASELINE_REPRESENTATION,
     RepresentationMatrices,
     StateRepresentation,
     WholeLogTfidf,
@@ -60,7 +61,7 @@ from logan.segmentation.base import Segmenter
 from logan.segmentation.gaps import SigmaTimeGapSegmenter, TimeGapSegmenter
 from logan.segmentation.metrics import (
     boundary_f1,
-    normalized_tokens,
+    event_type_set,
     structural_metrics,
 )
 from logan.segmentation.pseudo import (
@@ -102,7 +103,7 @@ def logged_stage(
     statuses: dict[str, dict[str, object]],
 ) -> Iterator[None]:
     started = time.perf_counter()
-    started_at = datetime.now(timezone.utc).isoformat()
+    started_at = datetime.now(timezone.utc).isoformat()  # noqa: UP017 - Python 3.10 support
     statuses[name] = {"status": "START", "started_at": started_at}
     logger.info("stage=%s status=START started_at=%s", name, started_at)
     try:
@@ -129,7 +130,7 @@ def make_segmenter(candidate: SegmenterCandidate) -> Segmenter:
     if candidate.name == "time_gap":
         return TimeGapSegmenter(float(candidate.parameters["threshold_seconds"]))
     if candidate.name == "sigma_time_gap":
-        return SigmaTimeGapSegmenter(float(candidate.parameters["epsilon"]))
+        return SigmaTimeGapSegmenter()
     if candidate.name == "voting_experts":
         return VotingExpertsSegmenter(
             int(candidate.parameters["window_size"]), int(candidate.parameters["minimum_votes"])
@@ -249,8 +250,8 @@ def _unique_pseudo_events(
         for occurrence in result.occurrences:
             signature = exact_event_signature(incident, occurrence.start_idx, occurrence.end_idx)
             if signature not in tokens:
-                tokens[signature] = normalized_tokens(
-                    incident.drain_messages[occurrence.start_idx : occurrence.end_idx]
+                tokens[signature] = event_type_set(
+                    incident.messages[occurrence.start_idx : occurrence.end_idx]
                 )
             counts[signature] = counts.get(signature, 0) + 1
             supports.setdefault(signature, set()).add(incident.key.serialized)
@@ -454,10 +455,17 @@ def _select_family_candidate(rows: Sequence[Mapping[str, Any]]) -> Mapping[str, 
 def _segmentation_validity(
     config: ExperimentConfig, metrics: Mapping[str, float]
 ) -> tuple[bool, str | None]:
+    """The four degeneracy guards of the concept note, applied before ranking."""
     validity = config.segmentation.validity
     failures = []
+    if metrics["single_event_incident_share"] > validity.maximum_single_event_incident_share:
+        failures.append("single_event_incident_share")
+    if metrics["boundary_density"] > validity.maximum_boundary_density:
+        failures.append("boundary_density")
     if metrics["singleton_share"] > validity.maximum_singleton_share:
         failures.append("singleton_share")
+    if metrics["multi_event_fraction"] < validity.minimum_multi_event_fraction:
+        failures.append("multi_event_fraction")
     return not failures, ",".join(failures) or None
 
 
@@ -514,12 +522,12 @@ def select_segmenter(
                 "family": family,
                 "valid": valid,
                 "rejection_reason": rejection_reason,
+                # Time-threshold families follow D_adj from the concept note.
+                # Voting Experts is ranked by repeated-fit boundary stability.
                 "family_objective": (
                     boundary_stability
                     if family == "voting_experts"
-                    else metrics["mean_adjacent_jaccard_distance_macro"]
-                    if family == "time_gap"
-                    else 0.0
+                    else metrics["adjacent_jaccard_distance"]
                 ),
                 "boundary_stability_f1": boundary_stability,
                 "runtime_seconds": time.perf_counter() - started,
@@ -533,6 +541,7 @@ def select_segmenter(
                 logger.info(
                     "segmentation phase=candidate_fit family=%s candidate=%s valid=%s "
                     "rejection_reason=%s events=%d "
+                    "event_occurrences=%d "
                     "boundary_density=%.8f multi_event_fraction=%.6f singleton_share=%.6f "
                     "objective=%s status=DONE duration_seconds=%.3f",
                     family,
@@ -540,6 +549,7 @@ def select_segmenter(
                     valid,
                     rejection_reason or "none",
                     int(metrics["number_of_events"]),
+                    int(metrics["event_occurrence_count"]),
                     float(metrics["boundary_density"]),
                     float(metrics["multi_event_fraction"]),
                     float(metrics["singleton_share"]),
@@ -550,8 +560,7 @@ def select_segmenter(
             family_selected_row = _select_family_candidate(rows)
         except ValueError as error:
             raise ValueError(
-                f"no {family} candidate satisfies singleton_share <= "
-                f"{config.segmentation.validity.maximum_singleton_share}"
+                f"every {family} candidate was rejected by the degeneracy guards"
             ) from error
         finalists[family] = next(
             candidate
@@ -650,6 +659,20 @@ def _subset(matrix: sparse.spmatrix, indices: Sequence[int]) -> sparse.csr_matri
     return sparse.csr_matrix(matrix)[list(indices)]
 
 
+def _label_space(*groups: Sequence[Incident]) -> tuple[str, ...]:
+    """The fixed set of root-cause classes used by every quality computation."""
+    return tuple(
+        sorted(
+            {
+                str(incident.root_cause)
+                for group in groups
+                for incident in group
+                if incident.root_cause is not None
+            }
+        )
+    )
+
+
 def _evaluate_representation(
     reference: sparse.spmatrix,
     query: sparse.spmatrix,
@@ -657,7 +680,7 @@ def _evaluate_representation(
     query_incidents: Sequence[Incident],
     retrieval_depth: int,
     vote_k: int,
-    metric_cutoffs: Sequence[int],
+    label_space: Sequence[str],
 ) -> tuple[list[dict[str, object]], dict[str, object], CosineKNNRCA]:
     reference_indices, reference_labels = _labeled_indices(reference_incidents)
     query_indices, query_labels = _labeled_indices(query_incidents)
@@ -671,47 +694,28 @@ def _evaluate_representation(
     predictions = model.infer_many(
         _subset(query, query_indices), [query_incidents[index].key for index in query_indices]
     )
-    rows, metrics = evaluate_rca(
-        predictions,
-        query_labels,
-        reference_labels,
-        [reference_incidents[index].key for index in reference_indices],
-        metric_cutoffs,
-    )
+    rows, metrics = evaluate_rca(predictions, query_labels, label_space)
     return rows, metrics, model
 
 
 def _bundles(
     train_incidents: Sequence[Incident],
     validation_incidents: Sequence[Incident],
-    holdout_incidents: Sequence[Incident] | None,
     train_segmentations: Sequence[SegmentationResult],
     validation_segmentations: Sequence[SegmentationResult],
-    holdout_segmentations: Sequence[SegmentationResult] | None,
     train_sequences: Sequence[StateSequence],
     validation_sequences: Sequence[StateSequence],
-    holdout_sequences: Sequence[StateSequence] | None,
     catalog: StateCatalog,
-    transition_weight: float,
-    seed: int,
 ) -> tuple[
     WholeLogTfidf,
     StateRepresentation,
     RepresentationMatrices,
     RepresentationMatrices,
-    RepresentationMatrices | None,
 ]:
     whole = WholeLogTfidf(catalog.config.tfidf_ngram_max).fit(train_incidents)
     state = StateRepresentation(catalog.state_count_with_unknown).fit(train_sequences)
     train_bundle = build_representation_bundle(
-        train_incidents,
-        train_segmentations,
-        train_sequences,
-        whole,
-        state,
-        catalog,
-        transition_weight,
-        seed,
+        train_incidents, train_segmentations, train_sequences, whole, state, catalog
     )
     validation_bundle = build_representation_bundle(
         validation_incidents,
@@ -720,100 +724,8 @@ def _bundles(
         whole,
         state,
         catalog,
-        transition_weight,
-        seed,
     )
-    holdout_bundle = None
-    if (
-        holdout_incidents is not None
-        and holdout_segmentations is not None
-        and holdout_sequences is not None
-    ):
-        holdout_bundle = build_representation_bundle(
-            holdout_incidents,
-            holdout_segmentations,
-            holdout_sequences,
-            whole,
-            state,
-            catalog,
-            transition_weight,
-            seed,
-        )
-    return whole, state, train_bundle, validation_bundle, holdout_bundle
-
-
-def _tune_retrieval(
-    config: ExperimentConfig,
-    train_incidents: Sequence[Incident],
-    validation_incidents: Sequence[Incident],
-    train_segmentations: Sequence[SegmentationResult],
-    validation_segmentations: Sequence[SegmentationResult],
-    train_sequences: Sequence[StateSequence],
-    validation_sequences: Sequence[StateSequence],
-    catalog: StateCatalog,
-) -> tuple[float, dict[str, int], dict[str, object]]:
-    candidates: list[dict[str, Any]] = []
-    for weight in config.rca.transition_weights:
-        _whole, _state, train, validation, _holdout = _bundles(
-            train_incidents,
-            validation_incidents,
-            None,
-            train_segmentations,
-            validation_segmentations,
-            None,
-            train_sequences,
-            validation_sequences,
-            None,
-            catalog,
-            weight,
-            config.run.seed,
-        )
-        for representation in (
-            "whole_log_tfidf",
-            "event_pooling",
-            "state_histogram",
-            "state_tfidf",
-            "state_tfidf_transitions",
-        ):
-            if (
-                representation != "state_tfidf_transitions"
-                and weight != config.rca.transition_weights[0]
-            ):
-                continue
-            for vote_k in config.rca.vote_k:
-                _rows, metrics, _model = _evaluate_representation(
-                    train.by_name(representation),
-                    validation.by_name(representation),
-                    train_incidents,
-                    validation_incidents,
-                    config.rca.retrieval_depth,
-                    vote_k,
-                    config.rca.metric_cutoffs,
-                )
-                candidates.append(
-                    {
-                        "representation": representation,
-                        "transition_weight": weight,
-                        "vote_k": vote_k,
-                        "nDCG@5": float(cast(Any, metrics["macro"])["nDCG@5"]),
-                    }
-                )
-    selected_k: dict[str, int] = {}
-    selected_weight = config.rca.transition_weights[0]
-    for representation in {str(row["representation"]) for row in candidates}:
-        selected = min(
-            [row for row in candidates if row["representation"] == representation],
-            key=lambda row: (
-                -float(row["nDCG@5"]),
-                float(row["transition_weight"]),
-                int(row["vote_k"]),
-            ),
-        )
-        selected_k[representation] = int(selected["vote_k"])
-        if representation == "state_tfidf_transitions":
-            selected_weight = float(selected["transition_weight"])
-    selected_k["shuffle_control"] = selected_k["state_tfidf_transitions"]
-    return selected_weight, selected_k, {"candidates": candidates}
+    return whole, state, train_bundle, validation_bundle
 
 
 def _rca_split(
@@ -823,27 +735,21 @@ def _rca_split(
     query: RepresentationMatrices,
     train_incidents: Sequence[Incident],
     query_incidents: Sequence[Incident],
-    selected_k: Mapping[str, int],
+    vote_k: int,
+    label_space: Sequence[str],
 ) -> tuple[list[dict[str, object]], dict[str, object], dict[str, CosineKNNRCA]]:
     all_rows: list[dict[str, object]] = []
     metrics: dict[str, object] = {}
     models: dict[str, CosineKNNRCA] = {}
-    for representation in (
-        "whole_log_tfidf",
-        "event_pooling",
-        "state_histogram",
-        "state_tfidf",
-        "state_tfidf_transitions",
-        "shuffle_control",
-    ):
+    for representation in ALL_REPRESENTATIONS:
         rows, result, model = _evaluate_representation(
             train.by_name(representation),
             query.by_name(representation),
             train_incidents,
             query_incidents,
             config.rca.retrieval_depth,
-            selected_k[representation],
-            config.rca.metric_cutoffs,
+            vote_k,
+            label_space,
         )
         for row in rows:
             row.update({"split": split_name, "representation": representation})
@@ -853,115 +759,57 @@ def _rca_split(
     return all_rows, metrics, models
 
 
-def _hypotheses(rows: Sequence[Mapping[str, Any]], config: ExperimentConfig) -> dict[str, object]:
-    by_representation: dict[str, dict[str, float]] = {}
-    for row in rows:
-        by_representation.setdefault(str(row["representation"]), {})[
-            f"{row['dataset_id']}::{row['incident_id']}"
-        ] = float(row["nDCG@5"])
-    pairs = {
-        "H_event": ("event_pooling", "whole_log_tfidf"),
-        "H_state": ("state_tfidf", "whole_log_tfidf"),
-        "H_order": ("state_tfidf_transitions", "state_tfidf"),
-        "shuffle_control": ("state_tfidf_transitions", "shuffle_control"),
+def _criterion(
+    rows: Sequence[Mapping[str, Any]],
+    metrics: Mapping[str, Any],
+    config: ExperimentConfig,
+    label_space: Sequence[str],
+) -> dict[str, object]:
+    """The protocol claim ``max_{r in R1} Q(r) > Q(r0)``.
+
+    ``Q`` is the configured classification metric (macro F1); accuracy is reported next
+    to it.  Each alternative is additionally compared with the baseline by a paired
+    bootstrap that recomputes ``Q`` on every resample.
+    """
+    metric = config.rca.primary_metric
+    if metric != DECISIVE_METRIC:
+        raise ValueError(f"the protocol claim is stated for {DECISIVE_METRIC}")
+    by_representation: dict[str, list[Mapping[str, Any]]] = {
+        name: [row for row in rows if row["representation"] == name] for name in ALL_REPRESENTATIONS
     }
-    return {
-        name: paired_bootstrap_difference(
-            by_representation[left],
-            by_representation[right],
+    quality = {
+        name: {key: float(cast(Any, metrics[name])["macro"][key]) for key in QUALITY_METRICS}
+        for name in ALL_REPRESENTATIONS
+    }
+    baseline = quality[BASELINE_REPRESENTATION][metric]
+    best_alternative = max(
+        ALTERNATIVE_REPRESENTATIONS, key=lambda name: (quality[name][metric], name)
+    )
+    comparisons = {
+        f"H_{name}": paired_bootstrap_quality(
+            by_representation[name],
+            by_representation[BASELINE_REPRESENTATION],
+            label_space,
+            metric=metric,
             samples=config.rca.bootstrap_samples,
             seed=config.rca.bootstrap_seed,
             confidence_level=config.rca.confidence_level,
         )
-        for name, (left, right) in pairs.items()
+        for name in ALTERNATIVE_REPRESENTATIONS
     }
-
-
-def _forecast_state_metrics(
-    rows: Sequence[Mapping[str, Any]],
-    state_count: int,
-    *,
-    probability_floor: float,
-    probability_sum_tolerance: float,
-    top_k_cutoffs: Sequence[int],
-    rare_state_max_support: int,
-) -> dict[str, object]:
-    true = np.asarray([int(row["true_next_state"]) for row in rows])
-    predicted = np.asarray([int(row["predicted_next_state"]) for row in rows])
-    probabilities = np.asarray([row["probabilities"] for row in rows], dtype=np.float64)
-    if probabilities.shape != (len(rows), state_count) or not np.isfinite(probabilities).all():
-        raise ValueError("invalid forecasting probabilities")
-    if not np.allclose(
-        probabilities.sum(axis=1),
-        1.0,
-        atol=probability_sum_tolerance,
-        rtol=probability_sum_tolerance,
-    ):
-        raise ValueError("forecast probabilities do not sum to one")
-    selected = np.clip(probabilities[np.arange(len(true)), true], probability_floor, 1.0)
-    nll = float(-np.log(selected).mean())
-    result: dict[str, object] = {
-        "accuracy": float(np.mean(true == predicted)),
-        "macro_f1": float(
-            f1_score(
-                true, predicted, labels=np.arange(state_count), average="macro", zero_division=0
-            )
-        ),
-        "nll": nll,
-        "perplexity": math.exp(nll),
-        "target_count": len(true),
+    return {
+        "statement": "max_{r in R1} Q(r) > Q(r0)",
+        "decisive_metric": metric,
+        "reported_metrics": list(QUALITY_METRICS),
+        "baseline_representation": BASELINE_REPRESENTATION,
+        "alternative_representations": list(ALTERNATIVE_REPRESENTATIONS),
+        "quality": quality,
+        "baseline_quality": baseline,
+        "best_alternative": best_alternative,
+        "best_alternative_quality": quality[best_alternative][metric],
+        "satisfied": bool(quality[best_alternative][metric] > baseline),
+        "paired_bootstrap": comparisons,
     }
-    ranking = np.argsort(-probabilities, axis=1)
-    for cutoff in top_k_cutoffs:
-        result[f"top_{cutoff}_accuracy"] = float(
-            np.mean(
-                [
-                    target in options[: min(cutoff, state_count)]
-                    for target, options in zip(true, ranking, strict=True)
-                ]
-            )
-        )
-    support = np.bincount(true, minlength=state_count)
-    for name, mask in (
-        ("unknown", true == 0),
-        (
-            "rare",
-            np.isin(
-                true,
-                np.flatnonzero((support > 0) & (support <= rare_state_max_support)),
-            ),
-        ),
-    ):
-        result[name] = {
-            "target_count": int(mask.sum()),
-            "accuracy": float(np.mean(true[mask] == predicted[mask])) if mask.any() else None,
-        }
-    return result
-
-
-def _time_metrics(rows: Sequence[Mapping[str, Any]]) -> dict[str, object]:
-    target = np.asarray([float(row["true_delta_seconds"]) for row in rows])
-    result: dict[str, object] = {
-        "target_count": len(target),
-        "invalid_timestamps": 0,
-        "zero_gap_share": float(np.mean(target == 0.0)),
-    }
-    for mode in ("oracle", "hard", "mixture"):
-        predicted = np.asarray([float(row[f"{mode}_delta_mean"]) for row in rows])
-        error = target - predicted
-        log_error = np.log1p(target) - np.log1p(predicted)
-        lower = np.asarray([float(row[f"{mode}_interval_low"]) for row in rows])
-        upper = np.asarray([float(row[f"{mode}_interval_high"]) for row in rows])
-        result[mode] = {
-            "mae": float(np.mean(np.abs(error))),
-            "rmse": float(np.sqrt(np.mean(np.square(error)))),
-            "log_mae": float(np.mean(np.abs(log_error))),
-            "log_rmse": float(np.sqrt(np.mean(np.square(log_error)))),
-            "nll": float(np.mean([float(row[f"{mode}_nll"]) for row in rows])),
-            "interval_coverage": float(np.mean((target >= lower) & (target <= upper))),
-            "interval_width": float(np.mean(upper - lower)),
-        }
-    return result
 
 
 def _compact_forecast_rows(
@@ -983,14 +831,7 @@ def _save_sparse_bundles(path: Path, bundles: Mapping[str, RepresentationMatrice
     payload: dict[str, np.ndarray] = {}
     for split_name, bundle in bundles.items():
         payload[f"{split_name}_keys"] = np.asarray([key.serialized for key in bundle.keys])
-        for representation in (
-            "whole_log_tfidf",
-            "event_pooling",
-            "state_histogram",
-            "state_tfidf",
-            "state_tfidf_transitions",
-            "shuffle_control",
-        ):
+        for representation in ALL_REPRESENTATIONS:
             matrix = bundle.by_name(representation).tocsr()
             prefix = f"{split_name}_{representation}"
             payload[f"{prefix}_data"] = matrix.data
@@ -1010,24 +851,19 @@ def _file_hash(path: Path) -> str:
 
 
 def _artifact_stage(relative: str) -> str:
-    if relative.startswith("projected_rca"):
-        return "projected_rca"
     if relative.startswith(
         ("segmentation_", "selected_pipeline", "models/atomic", "models/segmenter")
     ):
         return "segmenter_selection"
     if relative.startswith(("state_catalog", "models/state_catalog")):
         return "state_catalog"
-    if relative == "rca_selection.json":
-        return "validation"
     if relative.startswith(
         (
             "forecast_training",
-            "next_state_training",
+            "forecasting_data_diagnostics",
+            "models/forecasting_baselines",
             "models/transformer",
             "models/next_state_transformer",
-            "models/time_model",
-            "models/time_checkpoint",
             "nonfinite_",
         )
     ):
@@ -1038,15 +874,12 @@ def _artifact_stage(relative: str) -> str:
             "incident_representations",
             "models/state_representation",
             "models/whole_log",
-            "models/forecast_baselines",
             "rca_",
             "forecasting_",
-            "next_state_metrics",
-            "next_state_predictions",
-            "time_predictions",
+            "answers",
         )
     ):
-        return "holdout_evaluation"
+        return "validation_evaluation"
     return "run"
 
 
@@ -1057,7 +890,7 @@ def _write_manifest(
     statuses: Mapping[str, Mapping[str, object]],
 ) -> None:
     split_payload = json.loads(store.path("split.json").read_text(encoding="utf-8"))
-    split_sizes = {name: len(split_payload[name]) for name in ("train", "validation", "holdout")}
+    split_sizes = {name: len(split_payload[name]) for name in ("train", "validation")}
     event_count = (
         len(pd.read_parquet(store.path("event_occurrences.parquet"), columns=["state_id"]))
         if store.path("event_occurrences.parquet").is_file()
@@ -1118,243 +951,11 @@ def _write_manifest(
     )
 
 
-def _resume_compatible_config(payload: Mapping[str, Any]) -> dict[str, Any]:
-    normalized = json.loads(json.dumps(payload))
-    segmentation = normalized.get("segmentation", {})
-    if isinstance(segmentation, dict):
-        segmentation.setdefault(
-            "candidate_methods", ["time_gap", "sigma_time_gap", "voting_experts"]
-        )
-        stability = segmentation.get("stability", {})
-        if isinstance(stability, dict):
-            stability.pop("nvi_epsilon", None)
-    states = normalized.get("states", {})
-    if isinstance(states, dict):
-        states.pop("nvi_epsilon", None)
-    return normalized
-
-
-def _validate_segmenter_resume(
-    store: RunStore,
-    config: ExperimentConfig,
-    split: Mapping[str, Any],
-) -> tuple[dict[str, Any], str, str]:
-    source_config = yaml.safe_load(store.path("config.yaml").read_text(encoding="utf-8"))
-    if not isinstance(source_config, dict):
-        raise ValueError("resume config.yaml must contain a mapping")
-    source_compatible = _resume_compatible_config(source_config)
-    current = config.serializable()
-    checkpoint_sections = ("run", "data", "split", "segmentation")
-    if any(source_compatible.get(name) != current.get(name) for name in checkpoint_sections):
-        raise ValueError(
-            "resume config changes checkpoint-defining run, data, split, or segmentation settings"
-        )
-    source_split = json.loads(store.path("split.json").read_text(encoding="utf-8"))
-    if source_split.get("split_hash") != split.get("split_hash") or any(
-        source_split.get(name) != split.get(name)
-        for name in ("train", "validation", "holdout", "holdout_status")
-    ):
-        raise ValueError("resume split does not match the current deterministic split")
-    log_path = store.path("run.log")
-    return source_config, log_path.read_text(encoding="utf-8"), _file_hash(log_path)
-
-
-def _recover_segmenter_selection(
-    log_text: str,
-    source_log_sha256: str,
-    incidents: Sequence[Incident],
-    views: Sequence[SegmenterIncident],
-    config: ExperimentConfig,
-    split_hash: str,
-    logger: logging.Logger,
-) -> tuple[SegmenterSelection, dict[str, Any]]:
-    families = tuple(config.segmentation.candidate_methods)
-    candidate_by_id = {
-        candidate.candidate_id: candidate for candidate in config.segmentation.candidates
-    }
-    family_finalists: dict[str, str] = {}
-    finalist_pattern = re.compile(
-        r"segmentation phase=family_tuning family=(?P<family>\S+) "
-        r"finalist=(?P<candidate>\S+) status=DONE"
-    )
-    for match in finalist_pattern.finditer(log_text):
-        family_finalists[match.group("family")] = match.group("candidate")
-
-    candidate_rows: list[dict[str, Any]] = []
-    candidate_pattern = re.compile(
-        r"segmentation phase=candidate_fit family=(?P<family>\S+) "
-        r"candidate=(?P<candidate>\S+) valid=(?P<valid>True|False) "
-        r"rejection_reason=(?P<reason>\S+) events=(?P<events>\d+) "
-        r"boundary_density=(?P<density>[-+0-9.eE]+) "
-        r"multi_event_fraction=(?P<multi>[-+0-9.eE]+) "
-        r"singleton_share=(?P<singleton>[-+0-9.eE]+) "
-        r"objective=(?P<objective>\S+) status=DONE "
-        r"duration_seconds=(?P<duration>[-+0-9.eE]+)"
-    )
-    for match in candidate_pattern.finditer(log_text):
-        objective_text = match.group("objective")
-        objective = float(objective_text) if objective_text != "undefined" else math.nan
-        family = match.group("family")
-        candidate_rows.append(
-            {
-                "candidate_id": match.group("candidate"),
-                "family": family,
-                "valid": match.group("valid") == "True",
-                "rejection_reason": (
-                    None if match.group("reason") == "none" else match.group("reason")
-                ),
-                "family_objective": objective,
-                "boundary_stability_f1": (objective if family == "voting_experts" else None),
-                "runtime_seconds": float(match.group("duration")),
-                "number_of_events": float(match.group("events")),
-                "boundary_density": float(match.group("density")),
-                "multi_event_fraction": float(match.group("multi")),
-                "singleton_share": float(match.group("singleton")),
-            }
-        )
-
-    full_results: dict[str, tuple[float, int, float]] = {}
-    full_pattern = re.compile(
-        r"segmentation phase=pseudo_cluster context=(?P<family>\S+):full "
-        r"pseudo_clusters=(?P<clusters>\d+) silhouette=(?P<silhouette>[-+0-9.eE]+) "
-        r"status=DONE duration_seconds=(?P<duration>[-+0-9.eE]+)"
-    )
-    for match in full_pattern.finditer(log_text):
-        full_results[match.group("family")] = (
-            float(match.group("silhouette")),
-            int(match.group("clusters")),
-            float(match.group("duration")),
-        )
-
-    fit_durations: dict[str, float] = {}
-    fit_pattern = re.compile(
-        r"segmentation phase=fit_transform context=finalist_comparison:(?P<family>\S+) "
-        r"[^\n]* status=DONE duration_seconds=(?P<duration>[-+0-9.eE]+)"
-    )
-    for match in fit_pattern.finditer(log_text):
-        fit_durations[match.group("family")] = float(match.group("duration"))
-
-    expected = set(families)
-    if set(family_finalists) != expected or set(full_results) != expected:
-        raise ValueError(
-            "run.log is not a complete segmenter-selection checkpoint: "
-            f"finalists={sorted(family_finalists)}, full_results={sorted(full_results)}"
-        )
-    if not candidate_rows:
-        raise ValueError("run.log contains no completed segmenter candidates")
-    missing_candidates = sorted(set(family_finalists.values()) - set(candidate_by_id))
-    if missing_candidates:
-        raise ValueError(
-            f"resume finalists are absent from the current config: {missing_candidates}"
-        )
-
-    comparison_rows = []
-    for family in families:
-        silhouette, cluster_count, pseudo_runtime = full_results[family]
-        comparison_rows.append(
-            {
-                "family": family,
-                "candidate_id": family_finalists[family],
-                "jaccard_silhouette": silhouette,
-                "pseudo_cluster_count": cluster_count,
-                "method_complexity": METHOD_COMPLEXITY[family],
-                "runtime_seconds": pseudo_runtime + fit_durations.get(family, 0.0),
-            }
-        )
-    selected_row = _select_segmenter_finalist(
-        comparison_rows, config.segmentation.stability.silhouette_epsilon
-    )
-    selected_family = str(selected_row["family"])
-    selected_candidate = candidate_by_id[family_finalists[selected_family]]
-    logger.info(
-        "segmentation phase=resume_checkpoint source=run.log source_sha256=%s "
-        "winner=%s candidate=%s status=RECOVERED",
-        source_log_sha256,
-        selected_family,
-        selected_candidate.candidate_id,
-    )
-    model, results = _fit_results(
-        selected_candidate,
-        views,
-        context="resume_frozen_segmenter",
-        logger=logger,
-    )
-    candidates = pd.DataFrame(candidate_rows)
-    candidates["family_finalist"] = candidates["candidate_id"].isin(family_finalists.values())
-    candidates["selected"] = candidates["candidate_id"].eq(selected_candidate.candidate_id)
-    comparison = pd.DataFrame(comparison_rows)
-    comparison["selected"] = comparison["family"].eq(selected_family)
-    checkpoint = {
-        "schema_version": 3,
-        "status": "RECOVERED",
-        "source": "run.log",
-        "source_log_sha256": source_log_sha256,
-        "config_hash": config.config_hash,
-        "split_hash": split_hash,
-        "selection_method": "jaccard_silhouette_with_deterministic_ties",
-        "family_finalists": family_finalists,
-        "full_comparison": comparison_rows,
-        "winner": selected_family,
-        "candidate_id": selected_candidate.candidate_id,
-    }
-    return (
-        SegmenterSelection(
-            selected_candidate,
-            model,
-            results,
-            candidates,
-            comparison,
-        ),
-        checkpoint,
-    )
-
-
-def run_experiment(
-    config: ExperimentConfig,
-    *,
-    overwrite: bool = False,
-    dry_run: bool = False,
-    resume_from: str | None = None,
-) -> Path | None:
-    if resume_from not in (None, "segmenter_selection"):
-        raise ValueError("--resume-from accepts only 'segmenter_selection'")
-    if resume_from is not None and overwrite:
-        raise ValueError("--resume-from cannot be combined with --overwrite")
-    if resume_from is not None and dry_run:
-        raise ValueError("--resume-from cannot be combined with --dry-run")
+def run_experiment(config: ExperimentConfig, *, overwrite: bool = False) -> Path:
     discovery = discover_messages(config.data)
     split = make_splits(config, discovery)
-    if dry_run:
-        print(
-            json.dumps(
-                {
-                    "status": "VALID",
-                    "schema_version": 3,
-                    "incidents": len(discovery.selected),
-                    "excluded_root_cause_incidents": discovery.excluded_root_cause_incidents,
-                    "split_sizes": {
-                        "train": len(split["train"]),
-                        "validation": len(split["validation"]),
-                        "holdout": len(split["holdout"]),
-                    },
-                    "segmenter_families": config.segmentation.candidate_methods,
-                    "holdout_status": split["holdout_status"],
-                },
-                sort_keys=True,
-            )
-        )
-        return None
     store = RunStore(config)
-    resume_source_config: dict[str, Any] | None = None
-    resume_log_text: str | None = None
-    resume_log_hash: str | None = None
-    if resume_from == "segmenter_selection":
-        store.prepare_resume({"config.yaml", "split.json", "run.log"})
-        resume_source_config, resume_log_text, resume_log_hash = _validate_segmenter_resume(
-            store, config, split
-        )
-    else:
-        store.prepare(overwrite)
+    store.prepare(overwrite)
     logger = configure_logging(store.path("run.log"))
     statuses: dict[str, dict[str, object]] = {}
     split_hash: str | None = str(split["split_hash"])
@@ -1363,18 +964,12 @@ def run_experiment(
         with logged_stage(logger, "run", statuses):
             logger.info(
                 "data eligible_incidents=%d excluded_root_cause_incidents=%d "
-                "train=%d validation=%d holdout=%d",
+                "train=%d validation=%d",
                 len(discovery.selected),
                 discovery.excluded_root_cause_incidents,
                 len(split["train"]),
                 len(split["validation"]),
-                len(split["holdout"]),
             )
-            if (
-                resume_source_config is not None
-                and not store.path("resume_source_config.yaml").exists()
-            ):
-                store.write_yaml("resume_source_config.yaml", resume_source_config)
             store.write_yaml("config.yaml", config.serializable())
             store.write_json("data_quality.json", data_quality_payload(discovery, config))
             store.write_json("split.json", split)
@@ -1413,20 +1008,7 @@ def run_experiment(
                     len(encoder.token_to_id),
                     time.perf_counter() - encoding_started,
                 )
-                if resume_from == "segmenter_selection":
-                    assert resume_log_text is not None and resume_log_hash is not None
-                    selection, checkpoint = _recover_segmenter_selection(
-                        resume_log_text,
-                        resume_log_hash,
-                        encoded_train,
-                        train_views,
-                        config,
-                        str(split["split_hash"]),
-                        logger,
-                    )
-                    store.write_json("segmentation_resume_checkpoint.json", checkpoint)
-                else:
-                    selection = select_segmenter(encoded_train, train_views, config, logger)
+                selection = select_segmenter(encoded_train, train_views, config, logger)
                 store.write_parquet("segmentation_candidates.parquet", selection.candidate_frame)
                 store.write_parquet("segmentation_finalists.parquet", selection.comparison_frame)
                 store.write_yaml(
@@ -1465,8 +1047,7 @@ def run_experiment(
                     encoded_validation, validation_segmentations
                 )
                 validation_occurrences["split"] = "validation"
-                transition_weight, selected_k, tuning = _tune_retrieval(
-                    config,
+                whole, state, train_bundle, validation_bundle = _bundles(
                     encoded_train,
                     encoded_validation,
                     selection.results,
@@ -1475,45 +1056,108 @@ def run_experiment(
                     validation_sequences,
                     catalog,
                 )
-                store.write_json(
-                    "rca_selection.json",
-                    {
-                        **tuning,
-                        "selected_transition_weight": transition_weight,
-                        "selected_vote_k": selected_k,
-                    },
-                )
-                whole, state, train_bundle, validation_bundle, _ = _bundles(
-                    encoded_train,
-                    encoded_validation,
-                    None,
-                    selection.results,
-                    validation_segmentations,
-                    None,
-                    train_sequences,
-                    validation_sequences,
-                    None,
-                    catalog,
-                    transition_weight,
-                    config.run.seed,
-                )
-                validation_rca_rows, validation_rca_metrics, _ = _rca_split(
+                validation_label_space = _label_space(encoded_train, encoded_validation)
+                validation_rca_rows, validation_rca_metrics, rca_models = _rca_split(
                     config,
                     "validation",
                     train_bundle,
                     validation_bundle,
                     encoded_train,
                     encoded_validation,
-                    selected_k,
+                    config.rca.vote_k,
+                    validation_label_space,
                 )
             with logged_stage(logger, "forecasting_training", statuses):
+                train_forecast_trajectories = build_forecast_trajectories(
+                    train_sequences, catalog.unknown_state_id
+                )
+                validation_forecast_trajectories = build_forecast_trajectories(
+                    validation_sequences, catalog.unknown_state_id
+                )
+                train_forecast_dataset = WindowedForecastDataset(
+                    train_forecast_trajectories,
+                    config.forecasting.maximum_context_length,
+                    config.forecasting.window_stride,
+                )
+                validation_forecast_dataset = WindowedForecastDataset(
+                    validation_forecast_trajectories,
+                    config.forecasting.maximum_context_length,
+                    config.forecasting.window_stride,
+                )
+                forecast_data_diagnostics = {
+                    "schema_version": 1,
+                    "time_target": (
+                        "next_known_distinct_event_start - current_run_last_event_finish"
+                    ),
+                    "unknown_state_id": catalog.unknown_state_id,
+                    "known_state_class_count": catalog.n_known_states,
+                    "maximum_context_length": (config.forecasting.maximum_context_length),
+                    "window_stride": config.forecasting.window_stride,
+                    "train": trajectory_diagnostics(
+                        train_forecast_trajectories,
+                        train_forecast_dataset,
+                        catalog.unknown_state_id,
+                    ),
+                    "validation": trajectory_diagnostics(
+                        validation_forecast_trajectories,
+                        validation_forecast_dataset,
+                        catalog.unknown_state_id,
+                    ),
+                }
+                store.write_json(
+                    "forecasting_data_diagnostics.json",
+                    forecast_data_diagnostics,
+                )
+                logger.info(
+                    "forecasting diagnostics train_raw_max=%s "
+                    "train_compressed_max=%s train_chunks=%d validation_chunks=%d "
+                    "train_coverage=%.6f validation_coverage=%.6f",
+                    cast(
+                        dict[str, object],
+                        cast(dict[str, object], forecast_data_diagnostics["train"])[
+                            "raw_trajectory_lengths"
+                        ],
+                    )["maximum"],
+                    cast(
+                        dict[str, object],
+                        cast(dict[str, object], forecast_data_diagnostics["train"])[
+                            "compressed_trajectory_lengths"
+                        ],
+                    )["maximum"],
+                    len(train_forecast_dataset),
+                    len(validation_forecast_dataset),
+                    float(
+                        cast(
+                            Any,
+                            cast(
+                                dict[str, object],
+                                forecast_data_diagnostics["train"],
+                            )["coverage"],
+                        )
+                    ),
+                    float(
+                        cast(
+                            Any,
+                            cast(
+                                dict[str, object],
+                                forecast_data_diagnostics["validation"],
+                            )["coverage"],
+                        )
+                    ),
+                )
+                baselines = ForecastBaselines(
+                    catalog.state_count_with_unknown,
+                    config.forecasting.state_ngram_order,
+                    catalog.unknown_state_id,
+                ).fit(train_forecast_trajectories)
+                store.write_json("models/forecasting_baselines.json", baselines.artifact())
                 transformer = train_transformer(
-                    train_sequences,
+                    train_forecast_trajectories,
                     config.forecasting,
                     catalog.state_count_with_unknown,
                     config.forecasting.maximum_epochs,
                     config.run.seed,
-                    validation_sequences=validation_sequences,
+                    validation_trajectories=validation_forecast_trajectories,
                 )
                 transformer_path = store.path("models/transformer.safetensors")
                 save_file(
@@ -1523,20 +1167,26 @@ def run_experiment(
                     },
                     transformer_path,
                 )
-                train_target_count = sum(max(0, len(value.states) - 1) for value in train_sequences)
+                train_target_count = sum(
+                    value.target_count for value in train_forecast_trajectories
+                )
                 validation_target_count = sum(
-                    max(0, len(value.states) - 1) for value in validation_sequences
+                    value.target_count for value in validation_forecast_trajectories
                 )
                 store.write_json(
                     "models/next_state_transformer.json",
                     {
-                        "schema_version": 3,
-                        "artifact_type": "next_state_transformer_checkpoint",
-                        "task": "predict_next_state_from_state_prefix",
+                        "schema_version": 4,
+                        "artifact_type": "joint_next_state_and_time_checkpoint",
+                        "task": (
+                            "predict_next_known_distinct_state_and_event_gap"
+                            "_from_compressed_state_prefix"
+                        ),
                         "inputs": ["state_ids", "causal_position"],
                         "temporal_inputs_used": False,
                         "state_count": catalog.state_count_with_unknown,
                         "unknown_state_id": catalog.unknown_state_id,
+                        "target_state_ids": list(range(1, catalog.state_count_with_unknown)),
                         "padding_state_id": transformer.model.padding_state,
                         "architecture": {
                             "attention_backend": config.forecasting.attention_backend,
@@ -1554,17 +1204,35 @@ def run_experiment(
                             "best_epoch": transformer.best_epoch,
                             "stopped_epoch": transformer.stopped_epoch,
                             "epochs_ran": transformer.epochs_ran,
-                            "validation_micro_nll": transformer.validation_nll,
+                            "validation_joint_loss": transformer.validation_loss,
                             "optimizer_steps": transformer.optimizer_steps,
+                            "skipped_amp_steps": transformer.skipped_amp_steps,
                             "processed_targets_cumulative": transformer.processed_targets,
                             "train_incidents": len(train_sequences),
                             "validation_incidents": len(validation_sequences),
                             "train_targets_per_epoch": train_target_count,
                             "validation_targets": validation_target_count,
+                            "mixed_precision": transformer.mixed_precision,
+                            "incident_balancing": ("uniform incident, then uniform chunk"),
+                            "maximum_context_length": (transformer.maximum_context_length),
+                            "window_stride": transformer.window_stride,
+                            "batch_size": transformer.batch_size,
+                            "maximum_tokens_per_batch": (transformer.maximum_tokens_per_batch),
                         },
-                        "numeric_scaler": {
-                            **transformer.scaler.state(),
-                            "used_by_transformer": False,
+                        "objective": {
+                            "formula": (
+                                "-log p(next_known_distinct_state | H_j) "
+                                "+ lambda (z_j - log(1 + dt_j))^2"
+                            ),
+                            "lambda": transformer.time_weight,
+                            "time_target": (
+                                "log1p(target_event_start - current_run_last_event_finish)"
+                            ),
+                            "inverse_transform": (
+                                "expm1(z) added to current_run_last_event_finish"
+                                " when that finish is known"
+                            ),
+                            "heads_trained": "jointly, in one optimiser step",
                         },
                         "state_layout_fingerprint": catalog.state_layout_fingerprint,
                         "config_hash": config.config_hash,
@@ -1576,118 +1244,51 @@ def run_experiment(
                         },
                     },
                 )
-                time_fit = train_time_head(
-                    transformer,
-                    train_sequences,
-                    config.forecasting,
-                    config.forecasting.time_maximum_epochs,
-                    config.forecasting.time_seed,
-                    validation_sequences=validation_sequences,
-                )
-                time_model_path = store.path("models/time_model.safetensors")
-                save_file(
-                    {
-                        key: value.detach().cpu().contiguous()
-                        for key, value in time_fit.model.state_dict().items()
-                    },
-                    time_model_path,
-                )
-                store.write_json(
-                    "models/time_checkpoint.json",
-                    {
-                        "schema_version": 3,
-                        "artifact_type": "conditional_time_checkpoint",
-                        "task": "predict_seconds_until_next_state",
-                        "target": "log1p(delta_seconds)",
-                        "conditioned_on": ["history_hidden", "next_state_embedding"],
-                        "distribution": "lower_truncated_normal",
-                        "architecture": {
-                            "transformer_d_model": config.forecasting.d_model,
-                            "hidden_size": config.forecasting.time_hidden_size,
-                            "sigma_min": config.forecasting.sigma_min,
-                        },
-                        "training": {
-                            "seed": config.forecasting.time_seed,
-                            "device": time_fit.device,
-                            "best_epoch": time_fit.best_epoch,
-                            "stopped_epoch": time_fit.stopped_epoch,
-                            "epochs_ran": time_fit.epochs_ran,
-                            "validation_time_nll": time_fit.validation_nll,
-                            "train_targets_per_epoch": train_target_count,
-                            "validation_targets": validation_target_count,
-                        },
-                        "config_hash": config.config_hash,
-                        "split_hash": split_hash,
-                        "weights": {
-                            "path": "models/time_model.safetensors",
-                            "format": "safetensors",
-                            "sha256": _file_hash(time_model_path),
-                        },
-                        "transformer_dependency_sha256": _file_hash(transformer_path),
-                    },
-                )
-                next_state_history = [dict(row) for row in transformer.history]
-                history = [{"model": "transformer", **row} for row in next_state_history] + [
-                    {"model": "time", **row} for row in time_fit.history
-                ]
+                training_history = [dict(row) for row in transformer.history]
                 store.write_parquet(
-                    "next_state_training_history.parquet", pd.DataFrame(next_state_history)
+                    "forecast_training_history.parquet", pd.DataFrame(training_history)
                 )
-                store.write_json("next_state_training_history.json", next_state_history)
-                store.write_parquet("forecast_training_history.parquet", pd.DataFrame(history))
-                store.write_json("forecast_training_history.json", history)
-            with logged_stage(logger, "holdout_evaluation", statuses):
-                holdout_incidents = load_incidents(
-                    [by_key[key] for key in split["holdout"]],
-                    progress_enabled=config.progress.enabled,
-                    mininterval=config.progress.mininterval,
-                    description="load holdout incidents",
+                store.write_json("forecast_training_history.json", training_history)
+                validation_baseline_rows = baseline_predictions(
+                    baselines, validation_forecast_trajectories
                 )
-                encoded_holdout = encoder.transform_many(holdout_incidents)
-                holdout_views = tuple(incident.segmenter_view() for incident in encoded_holdout)
-                holdout_segmentations = selection.model.transform_many(holdout_views)
-                holdout_sequences, holdout_occurrences = catalog.transform_many(
-                    encoded_holdout, holdout_segmentations
+                validation_transformer_rows = transformer_predictions(
+                    transformer, validation_forecast_trajectories
                 )
-                holdout_occurrences["split"] = "holdout"
-                _, _, train_bundle, validation_bundle, holdout_bundle = _bundles(
-                    encoded_train,
-                    encoded_validation,
-                    encoded_holdout,
-                    selection.results,
-                    validation_segmentations,
-                    holdout_segmentations,
-                    train_sequences,
-                    validation_sequences,
-                    holdout_sequences,
-                    catalog,
-                    transition_weight,
-                    config.run.seed,
-                )
-                assert holdout_bundle is not None
-                holdout_rca_rows, holdout_rca_metrics, _rca_models = _rca_split(
-                    config,
-                    "holdout",
-                    train_bundle,
-                    holdout_bundle,
-                    encoded_train,
-                    encoded_holdout,
-                    selected_k,
-                )
-                all_rca_rows = [*validation_rca_rows, *holdout_rca_rows]
-                store.write_parquet("rca_predictions.parquet", pd.DataFrame(all_rca_rows))
+                validation_forecast_rows = [
+                    *validation_baseline_rows,
+                    *validation_transformer_rows,
+                ]
+                for row in validation_forecast_rows:
+                    row["split"] = "validation"
+                validation_forecast_metrics = {
+                    model_name: balanced_forecasting_metrics(
+                        [row for row in validation_forecast_rows if row["model"] == model_name],
+                        catalog.state_count_with_unknown,
+                        top_k_cutoffs=config.forecasting.state_top_k,
+                        probability_floor=config.forecasting.probability_floor,
+                        probability_sum_tolerance=(config.forecasting.probability_sum_tolerance),
+                    )
+                    for model_name in (*baselines.model_names, "transformer")
+                }
+            with logged_stage(logger, "validation_evaluation", statuses):
+                store.write_parquet("rca_predictions.parquet", pd.DataFrame(validation_rca_rows))
                 store.write_json(
                     "rca_metrics.json",
                     {
+                        "protocol": "train_validation",
+                        "vote_k": config.rca.vote_k,
                         "validation": validation_rca_metrics,
-                        "holdout": holdout_rca_metrics,
-                        "hypotheses": _hypotheses(holdout_rca_rows, config),
-                        "holdout_status": config.split.holdout_status,
-                        "final_claims_allowed": config.split.holdout_status == "untouched_holdout",
+                        "criterion": _criterion(
+                            validation_rca_rows,
+                            validation_rca_metrics,
+                            config,
+                            validation_label_space,
+                        ),
                     },
                 )
                 all_occurrences = pd.concat(
-                    [train_occurrences, validation_occurrences, holdout_occurrences],
+                    [train_occurrences, validation_occurrences],
                     ignore_index=True,
                 )
                 store.write_parquet("event_occurrences.parquet", all_occurrences)
@@ -1696,12 +1297,10 @@ def run_experiment(
                     {
                         "train": train_bundle,
                         "validation": validation_bundle,
-                        "holdout": holdout_bundle,
                     },
                 )
                 state.save_layout(store.path("models/state_representation.json"))
                 joblib.dump(whole, store.path("models/whole_log_tfidf.joblib"))
-                forecast_rows: list[dict[str, object]] = []
                 forecasting_protocol = (
                     "retrospective_event_prefix"
                     if selection.candidate.name == "voting_experts"
@@ -1709,112 +1308,70 @@ def run_experiment(
                 )
                 forecasting_metrics: dict[str, object] = {
                     "protocol": forecasting_protocol,
+                    "evaluation_split": "validation",
+                    "target": "next_known_distinct_state",
+                    "time_target": (
+                        "next_known_distinct_event_start - current_run_last_event_finish"
+                    ),
+                    "validation": validation_forecast_metrics,
                 }
-                baseline_models: dict[str, StateForecaster] = {
-                    "unigram": UnigramForecaster(
-                        catalog.state_count_with_unknown, config.forecasting.smoothing_alpha
-                    ).fit(train_sequences),
-                    "markov": MarkovForecaster(
-                        catalog.state_count_with_unknown, config.forecasting.smoothing_alpha
-                    ).fit(train_sequences),
-                    "state_ngram": StateNGramForecaster(
-                        catalog.state_count_with_unknown,
-                        config.forecasting.ngram_order,
-                        config.forecasting.smoothing_alpha,
-                    ).fit(train_sequences),
-                }
-                store.write_json(
-                    "models/forecast_baselines.json",
-                    {
-                        "schema_version": 3,
-                        "artifact_type": "next_state_baselines",
-                        "task": "predict_next_state_from_state_prefix",
-                        "state_layout_fingerprint": catalog.state_layout_fingerprint,
-                        "models": {
-                            name: cast(Any, model).state()
-                            for name, model in baseline_models.items()
-                        },
-                    },
-                )
-                for name, model in baseline_models.items():
-                    rows = baseline_predictions(
-                        model, holdout_sequences, name, config.forecasting.chunk_size
-                    )
-                    forecast_rows.extend(rows)
-                    forecasting_metrics[name] = _forecast_state_metrics(
-                        rows,
-                        catalog.state_count_with_unknown,
-                        probability_floor=config.forecasting.probability_floor,
-                        probability_sum_tolerance=config.forecasting.probability_sum_tolerance,
-                        top_k_cutoffs=config.forecasting.state_top_k,
-                        rare_state_max_support=config.forecasting.rare_state_max_support,
-                    )
-                transformer_rows, _hidden = transformer_predictions(
-                    transformer, holdout_sequences, config.forecasting.chunk_size
-                )
-                forecast_rows.extend(transformer_rows)
-                forecasting_metrics["transformer"] = _forecast_state_metrics(
-                    transformer_rows,
-                    catalog.state_count_with_unknown,
-                    probability_floor=config.forecasting.probability_floor,
-                    probability_sum_tolerance=config.forecasting.probability_sum_tolerance,
-                    top_k_cutoffs=config.forecasting.state_top_k,
-                    rare_state_max_support=config.forecasting.rare_state_max_support,
-                )
-                time_rows = time_predictions(
-                    transformer, time_fit, holdout_sequences, config.forecasting
-                )
-                forecasting_metrics["time"] = _time_metrics(time_rows)
-                forecasting_metrics["holdout_status"] = config.split.holdout_status
                 compact_forecast_rows = _compact_forecast_rows(
-                    forecast_rows, config.forecasting.prediction_top_k
+                    validation_forecast_rows, config.forecasting.prediction_top_k
                 )
-                next_state_predictions = pd.DataFrame(compact_forecast_rows)
-                store.write_parquet("forecasting_predictions.parquet", next_state_predictions)
-                store.write_parquet("next_state_predictions.parquet", next_state_predictions)
-                store.write_parquet("time_predictions.parquet", pd.DataFrame(time_rows))
+                store.write_parquet(
+                    "forecasting_predictions.parquet", pd.DataFrame(compact_forecast_rows)
+                )
                 store.write_json("forecasting_metrics.json", forecasting_metrics)
+
+                # A(I, H_j): the answer the engineer receives for every observed prefix.
+                # The online alert reuses the state TF-IDF neighbours, because that is the
+                # representation that can be recomputed from a partial state history.
+                answer_model = rca_models["state_tfidf"]
+                probabilities_by_incident: dict[str, dict[int, np.ndarray]] = {}
+                log_delays_by_incident: dict[str, dict[int, float]] = {}
+                for row in validation_transformer_rows:
+                    serialized = f"{row['dataset_id']}::{row['incident_id']}"
+                    position = int(cast(Any, row["compressed_position"]))
+                    probabilities_by_incident.setdefault(serialized, {})[position] = np.asarray(
+                        row["probabilities"], dtype=np.float64
+                    )
+                    log_delays_by_incident.setdefault(serialized, {})[position] = float(
+                        cast(Any, row["predicted_log_delay"])
+                    )
+                answer_rows: list[dict[str, object]] = []
+                raw_sequence_by_key = {
+                    sequence.key.serialized: sequence for sequence in validation_sequences
+                }
+                for trajectory in validation_forecast_trajectories:
+                    serialized = trajectory.key
+                    if serialized not in probabilities_by_incident:
+                        continue
+                    answer_rows.extend(
+                        value.payload()
+                        for value in answers_for_trajectory(
+                            trajectory,
+                            raw_sequence_by_key[serialized],
+                            probabilities_by_incident[serialized],
+                            log_delays_by_incident[serialized],
+                            answer_model,
+                            state,
+                        )
+                    )
                 store.write_json(
-                    "next_state_metrics.json",
+                    "answers.json",
                     {
-                        "schema_version": 3,
-                        "task": "predict_next_state_from_state_prefix",
-                        "protocol": forecasting_protocol,
-                        "state_count": catalog.state_count_with_unknown,
-                        "holdout_status": config.split.holdout_status,
-                        "models": {
-                            name: forecasting_metrics[name]
-                            for name in ("unigram", "markov", "state_ngram", "transformer")
-                        },
+                        "schema_version": 5,
+                        "formula": "A(I, H_j) = (y_hat, N_k(I), c_hat_{j+1}, p_c, t^st_{j+1})",
+                        "time_contract": (
+                            "delta is available at state entry; absolute timestamp "
+                            "is materialized when current run finish is known"
+                        ),
+                        "split": "validation",
+                        "representation": "state_tfidf",
+                        "vote_k": config.rca.vote_k,
+                        "answers": answer_rows,
                     },
                 )
-                if config.projected_rca.enabled:
-                    probability_map = {
-                        (
-                            f"{row['dataset_id']}::{row['incident_id']}",
-                            int(cast(Any, row["prefix_length"])),
-                        ): np.asarray(row["probabilities"], dtype=np.float64)
-                        for row in transformer_rows
-                    }
-                    projected_rows, projected_metrics = run_projected_rca(
-                        state,
-                        _rca_models["state_tfidf_transitions"],
-                        holdout_sequences,
-                        {
-                            incident.key: str(incident.root_cause)
-                            for incident in encoded_holdout
-                            if incident.root_cause is not None
-                        },
-                        probability_map,
-                        transition_weight,
-                        hard_ablation=config.projected_rca.hard_argmax_ablation,
-                    )
-                    projected_metrics["protocol"] = forecasting_protocol
-                    store.write_parquet("projected_rca.parquet", pd.DataFrame(projected_rows))
-                    store.write_json("projected_rca_metrics.json", projected_metrics)
-            statuses["projected_rca"] = {
-                "status": "DONE" if config.projected_rca.enabled else "SKIPPED_OPTIONAL"
-            }
             statuses["mvp"] = {"status": "DONE"}
     except BaseException as error:
         if isinstance(error, NonFiniteError):
@@ -1822,15 +1379,7 @@ def run_experiment(
                 "nonfinite_diagnostic.json",
                 {"status": error.status, "location": error.location, "sensitive_content": False},
             )
-        statuses.setdefault("holdout_evaluation", {"status": "BLOCKED_UPSTREAM"})
-        statuses.setdefault(
-            "projected_rca",
-            {
-                "status": (
-                    "BLOCKED_UPSTREAM" if config.projected_rca.enabled else "SKIPPED_OPTIONAL"
-                )
-            },
-        )
+        statuses.setdefault("validation_evaluation", {"status": "BLOCKED_UPSTREAM"})
         statuses.setdefault("mvp", {"status": "BLOCKED_UPSTREAM"})
         store.write_json("run_status.json", statuses)
         _write_manifest(store, config, split_hash, statuses)

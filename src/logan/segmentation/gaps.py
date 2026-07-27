@@ -1,3 +1,15 @@
+"""Time-gap segmenters.
+
+Both segmenters place a boundary *before* the message whose preceding gap
+``g_ij = t_ij - t_i,j-1`` is judged large.  They differ in what "large" means:
+
+* :class:`TimeGapSegmenter` compares the gap with a single global threshold
+  ``Delta`` chosen on the training logs by maximising the incident-balanced
+  mean Jaccard distance between adjacent events;
+* :class:`SigmaTimeGapSegmenter` compares the gap with the running statistics of the
+  gaps that precede it *inside the same log*: ``g_q > mu^-_q + 2 sigma^-_q``.
+"""
+
 from __future__ import annotations
 
 import math
@@ -8,8 +20,11 @@ from typing import Any
 import numpy as np
 from typing_extensions import Self
 
-from logan.domain import Boundary, BoundaryProvenance, SegmentationResult, SegmenterIncident
+from logan.domain import Boundary, BoundaryProvenance, SegmenterIncident
 from logan.segmentation.base import Segmenter
+
+SIGMA_MULTIPLIER = 2.0
+SIGMA_DDOF = 1
 
 
 def consecutive_gaps(incident: SegmenterIncident) -> tuple[float, ...]:
@@ -22,6 +37,8 @@ def consecutive_gaps(incident: SegmenterIncident) -> tuple[float, ...]:
 
 @dataclass
 class TimeGapSegmenter(Segmenter):
+    """Fixed threshold: a boundary is placed before message ``j`` when ``g_ij > Delta``."""
+
     threshold_seconds: float
     name: str = "time_gap"
 
@@ -42,30 +59,14 @@ class TimeGapSegmenter(Segmenter):
         return {"name": self.name, "threshold_seconds": self.threshold_seconds}
 
 
-@dataclass(frozen=True)
-class WelfordSnapshot:
-    count: int
-    mean: float
-    m2: float
-    ddof: int = 1
-
-    @property
-    def std(self) -> float:
-        if self.count <= self.ddof:
-            return 0.0
-        return math.sqrt(max(0.0, self.m2) / (self.count - self.ddof))
-
-
 @dataclass
 class WelfordAccumulator:
+    """Running mean and standard deviation of the gaps seen so far in one log."""
+
     count: int = 0
     mean: float = 0.0
     m2: float = 0.0
-    ddof: int = 1
-
-    @classmethod
-    def from_snapshot(cls, snapshot: WelfordSnapshot) -> WelfordAccumulator:
-        return cls(snapshot.count, snapshot.mean, snapshot.m2, snapshot.ddof)
+    ddof: int = SIGMA_DDOF
 
     def update(self, value: float) -> None:
         if not math.isfinite(value):
@@ -76,116 +77,65 @@ class WelfordAccumulator:
         self.m2 += delta * (value - self.mean)
 
     @property
-    def std(self) -> float:
-        return self.snapshot().std
+    def defined(self) -> bool:
+        return self.count > self.ddof
 
-    def snapshot(self) -> WelfordSnapshot:
-        return WelfordSnapshot(self.count, self.mean, self.m2, self.ddof)
+    @property
+    def std(self) -> float:
+        if not self.defined:
+            return 0.0
+        return math.sqrt(max(0.0, self.m2) / (self.count - self.ddof))
 
 
 class SigmaTimeGapSegmenter(Segmenter):
+    """Adaptive threshold, computed from the preceding gaps of the same incident.
+
+    For gap ``g_q`` the statistics ``mu^-_q`` and ``sigma^-_q`` are taken over
+    ``g_1 .. g_{q-1}`` of the *same* log, and the two-sigma rule
+    ``g_q > mu^-_q + 2 sigma^-_q`` decides the boundary.  The current gap joins the
+    statistics only after that decision, so the rule never sees its own value.
+
+    The segmenter carries no fitted state: every incident is segmented independently,
+    and the result does not depend on the order in which incidents are processed.
+    """
+
     name = "sigma_time_gap"
 
-    def __init__(self, epsilon: float, *, multiplier: float = 2.0, ddof: int = 1):
-        if multiplier != 2.0:
+    def __init__(self, *, multiplier: float = SIGMA_MULTIPLIER, ddof: int = SIGMA_DDOF):
+        if multiplier != SIGMA_MULTIPLIER:
             raise ValueError("sigma-time-gap multiplier is normatively fixed at 2")
-        if ddof != 1:
+        if ddof != SIGMA_DDOF:
             raise ValueError("sigma-time-gap ddof is fixed at 1 for this protocol")
-        if not math.isfinite(epsilon) or epsilon < 0:
-            raise ValueError("sigma-time-gap epsilon must be finite and nonnegative")
-        self.multiplier = 2.0
-        self.ddof = 1
-        self.epsilon = float(epsilon)
-        self.snapshot = WelfordSnapshot(0, 0.0, 0.0, self.ddof)
-        self.incident_order: tuple[str, ...] = ()
-        self.fitted = False
-
-    def _boundaries(
-        self,
-        incident: SegmenterIncident,
-        accumulator: WelfordAccumulator,
-        *,
-        update: bool,
-    ) -> tuple[Boundary, ...]:
-        result: list[Boundary] = []
-        for position, gap in enumerate(consecutive_gaps(incident), start=1):
-            threshold = accumulator.mean + self.multiplier * accumulator.std + self.epsilon
-            if accumulator.count > accumulator.ddof and gap > threshold:
-                scale = max(
-                    accumulator.std,
-                    self.epsilon,
-                    float(np.finfo(np.float64).eps),
-                )
-                result.append(
-                    Boundary(position, BoundaryProvenance.TIME, (gap - accumulator.mean) / scale)
-                )
-            if update:
-                accumulator.update(gap)
-        return tuple(result)
-
-    def _render(
-        self, incident: SegmenterIncident, boundaries: tuple[Boundary, ...]
-    ) -> SegmentationResult:
-        return self._build_result(incident, boundaries)
-
-    def fit_transform(
-        self, train_incidents: Sequence[SegmenterIncident]
-    ) -> tuple[SegmentationResult, ...]:
-        ordered = tuple(sorted(train_incidents, key=lambda incident: incident.key))
-        if not ordered:
-            raise ValueError("sigma-time-gap requires at least one training incident")
-        accumulator = WelfordAccumulator(ddof=self.ddof)
-        for gap in consecutive_gaps(ordered[0]):
-            accumulator.update(gap)
-        by_key: dict[object, SegmentationResult] = {}
-        first_boundaries = self._boundaries(ordered[0], accumulator, update=False)
-        by_key[ordered[0].key] = self._render(ordered[0], first_boundaries)
-        for incident in ordered[1:]:
-            boundaries = self._boundaries(incident, accumulator, update=True)
-            by_key[incident.key] = self._render(incident, boundaries)
-        self.snapshot = accumulator.snapshot()
-        self.incident_order = tuple(incident.key.serialized for incident in ordered)
-        self.fitted = True
-        return tuple(by_key[incident.key] for incident in train_incidents)
+        self.multiplier = SIGMA_MULTIPLIER
+        self.ddof = SIGMA_DDOF
 
     def fit(self, train_incidents: Sequence[SegmenterIncident]) -> Self:
-        self.fit_transform(train_incidents)
         return self
 
-    def transform_many(
-        self, incidents: Sequence[SegmenterIncident]
-    ) -> tuple[SegmentationResult, ...]:
-        if not self.fitted:
-            raise RuntimeError("sigma-time-gap has not been fitted")
-        accumulator = WelfordAccumulator.from_snapshot(self.snapshot)
-        ordered = tuple(sorted(incidents, key=lambda incident: incident.key))
-        by_key = {
-            incident.key: self._render(
-                incident,
-                self._boundaries(incident, accumulator, update=True),
-            )
-            for incident in ordered
-        }
-        return tuple(by_key[incident.key] for incident in incidents)
-
     def internal_boundaries(self, incident: SegmenterIncident) -> tuple[Boundary, ...]:
-        if not self.fitted:
-            raise RuntimeError("sigma-time-gap has not been fitted")
-        accumulator = WelfordAccumulator.from_snapshot(self.snapshot)
-        return self._boundaries(incident, accumulator, update=False)
+        accumulator = WelfordAccumulator(ddof=self.ddof)
+        result: list[Boundary] = []
+        for position, gap in enumerate(consecutive_gaps(incident), start=1):
+            if accumulator.defined:
+                threshold = accumulator.mean + self.multiplier * accumulator.std
+                if gap > threshold:
+                    scale = max(accumulator.std, float(np.finfo(np.float64).eps))
+                    result.append(
+                        Boundary(
+                            position,
+                            BoundaryProvenance.TIME,
+                            (gap - accumulator.mean) / scale,
+                        )
+                    )
+            accumulator.update(gap)
+        return tuple(result)
 
     def state(self) -> dict[str, Any]:
         return {
             "name": self.name,
-            "count": self.snapshot.count,
-            "mean": self.snapshot.mean,
-            "M2": self.snapshot.m2,
-            "std_definition": "sqrt(M2 / (count - ddof)) when count > ddof",
-            "ddof": self.ddof,
             "multiplier": self.multiplier,
-            "epsilon": self.epsilon,
-            "incident_order": list(self.incident_order),
-            "warmup": "first incident gaps added once, then resegmented without update",
-            "transform_update_mode": "independent snapshot clone per split",
-            "fitted": self.fitted,
+            "ddof": self.ddof,
+            "statistics_scope": "per_incident_prefix",
+            "std_definition": "sqrt(M2 / (count - ddof)) when count > ddof",
+            "current_gap_enters_statistics": "after the boundary decision",
         }

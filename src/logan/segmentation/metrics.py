@@ -1,21 +1,33 @@
+"""Structural segmentation metrics.
+
+Notation follows the concept note:
+
+* ``A(E)``  -- the set of message *types* contained in event ``E``;
+* ``d_J``   -- the Jaccard distance between two adjacent events;
+* ``D_i``   -- the mean adjacent distance inside incident ``i``;
+* ``D_adj`` -- ``D_i`` averaged over the incidents that have at least two events.
+"""
+
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Sequence
 
 import numpy as np
 
 from logan.domain import SegmentationResult, SegmenterIncident
 
-Partition = tuple[int, ...]
-TOKEN_PATTERN = re.compile(r"\w+", flags=re.UNICODE)
+EventAlphabet = frozenset[str]
+EventBunch = set[EventAlphabet]
 
 
-def normalized_tokens(messages: Sequence[str]) -> frozenset[str]:
-    return frozenset(
-        token for message in messages for token in TOKEN_PATTERN.findall(str(message).casefold())
-    )
+def event_type_set(message_types: Sequence[str]) -> frozenset[str]:
+    """``A(E)`` -- the set of message types occurring in an event.
+
+    Message identity is the complete ``Content`` value from the source selected by
+    ``layout_priority``. The values are not tokenized or replaced by Drain templates.
+    """
+    return frozenset(str(value) for value in message_types)
 
 
 def jaccard_similarity(left: frozenset[str], right: frozenset[str]) -> float:
@@ -26,122 +38,112 @@ def jaccard_similarity(left: frozenset[str], right: frozenset[str]) -> float:
     return len(left & right) / len(left | right)
 
 
+def jaccard_distance(left: frozenset[str], right: frozenset[str]) -> float:
+    """``d_J(E, E') = 1 - |A(E) & A(E')| / |A(E) | A(E')|``."""
+    return 1.0 - jaccard_similarity(left, right)
+
+
 def boundary_f1(left: Sequence[int], right: Sequence[int]) -> float:
+    """``F1(B1, B2) = 2 |B1 & B2| / (|B1| + |B2|)`` on exact boundary positions."""
     left_set = set(left)
     right_set = set(right)
     denominator = len(left_set) + len(right_set)
     return 0.0 if denominator == 0 else 2.0 * len(left_set & right_set) / denominator
 
 
-def boundary_positions(result: SegmentationResult) -> Partition:
-    return tuple(boundary.position for boundary in result.boundaries)
-
-
-def _interval_contingency(
-    first: Sequence[int], second: Sequence[int]
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
-    first_values = np.asarray(first, dtype=np.int64)
-    second_values = np.asarray(second, dtype=np.int64)
-    if (
-        first_values.ndim != 1
-        or second_values.ndim != 1
-        or first_values.size < 2
-        or second_values.size < 2
-        or first_values[0] != 0
-        or second_values[0] != 0
-        or first_values[-1] != second_values[-1]
-        or np.any(np.diff(first_values) <= 0)
-        or np.any(np.diff(second_values) <= 0)
-    ):
-        raise ValueError("partition boundaries must be ordered, exhaustive, and aligned")
-    first_lengths = np.diff(first_values)
-    second_lengths = np.diff(second_values)
-    overlaps: list[int] = []
-    first_index = 0
-    second_index = 0
-    while first_index < len(first_lengths) and second_index < len(second_lengths):
-        left = max(first_values[first_index], second_values[second_index])
-        first_end = first_values[first_index + 1]
-        second_end = second_values[second_index + 1]
-        right = min(first_end, second_end)
-        if right > left:
-            overlaps.append(int(right - left))
-        if first_end <= second_end:
-            first_index += 1
-        if second_end <= first_end:
-            second_index += 1
-    return (
-        first_lengths,
-        second_lengths,
-        np.asarray(overlaps, dtype=np.int64),
-        int(first_values[-1]),
+def event_type_sets(
+    incident: SegmenterIncident, result: SegmentationResult
+) -> tuple[frozenset[str], ...]:
+    positions = [boundary.position for boundary in result.boundaries]
+    return tuple(
+        event_type_set(incident.messages[start:end])
+        for start, end in zip(positions[:-1], positions[1:], strict=True)
     )
 
 
-def partition_agreement(first: Sequence[int], second: Sequence[int]) -> dict[str, float]:
-    first_lengths, second_lengths, overlaps, total = _interval_contingency(first, second)
-    if total == 0:
-        return {"fmi": 1.0, "nmi": 1.0, "variation_information": 0.0}
+def incident_adjacent_distance(
+    incident: SegmenterIncident, result: SegmentationResult
+) -> float | None:
+    """``D_i`` -- mean ``d_J`` over adjacent event pairs, or ``None`` when ``J_i < 2``."""
+    sets = event_type_sets(incident, result)
+    if len(sets) < 2:
+        return None
+    distances = [
+        jaccard_distance(left, right) for left, right in zip(sets[:-1], sets[1:], strict=True)
+    ]
+    return float(np.mean(distances))
 
-    def pairs(values: np.ndarray) -> float:
-        floats = values.astype(np.float64)
-        return float(np.sum(floats * (floats - 1.0) / 2.0))
 
-    true_positive = pairs(overlaps)
-    first_pairs = pairs(first_lengths)
-    second_pairs = pairs(second_lengths)
-    denominator = math.sqrt(first_pairs * second_pairs)
-    fmi = true_positive / denominator if denominator else 0.0
+def _event_bunches(event_sets: Sequence[EventAlphabet]) -> tuple[EventBunch, ...]:
+    """The legacy alphabeaver-ml grouping of unique events into event bunches."""
+    bunches: list[EventBunch] = []
+    seen: set[EventAlphabet] = set()
+    for event in event_sets:
+        if event in seen:
+            continue
+        seen.add(event)
+        added = False
+        for bunch in bunches:
+            close_events = 0
+            for existing in bunch:
+                symmetric_difference = len(event ^ existing)
+                if symmetric_difference > 3 or (len(event) == 1 and symmetric_difference >= 2):
+                    break
+                close_events += 1
+            if close_events == len(bunch):
+                bunch.add(event)
+                added = True
+                break
+        if not added:
+            bunches.append({event})
+    return tuple(bunches)
 
-    probability_first = first_lengths.astype(np.float64) / total
-    probability_second = second_lengths.astype(np.float64) / total
-    entropy_first = -float(np.sum(probability_first * np.log(probability_first)))
-    entropy_second = -float(np.sum(probability_second * np.log(probability_second)))
 
-    mutual_information = 0.0
-    first_index = 0
-    second_index = 0
-    overlap_index = 0
-    first_values = np.asarray(first, dtype=np.int64)
-    second_values = np.asarray(second, dtype=np.int64)
-    while first_index < len(first_lengths) and second_index < len(second_lengths):
-        left = max(first_values[first_index], second_values[second_index])
-        first_end = first_values[first_index + 1]
-        second_end = second_values[second_index + 1]
-        right = min(first_end, second_end)
-        if right > left:
-            overlap = float(overlaps[overlap_index])
-            overlap_index += 1
-            probability = overlap / total
-            mutual_information += probability * math.log(
-                overlap
-                * total
-                / (float(first_lengths[first_index]) * float(second_lengths[second_index]))
-            )
-        if first_end <= second_end:
-            first_index += 1
-        if second_end <= first_end:
-            second_index += 1
+def _mean_jaccard_distance_between_bunches(bunches: Sequence[EventBunch]) -> float:
+    distances: list[float] = []
+    for left_index, left_bunch in enumerate(bunches):
+        for right_bunch in bunches[left_index + 1 :]:
+            pair_distances = [
+                jaccard_distance(left, right) for left in left_bunch for right in right_bunch
+            ]
+            distances.append(float(np.mean(pair_distances)))
+    return float(np.mean(distances)) if distances else math.nan
 
-    average_entropy = 0.5 * (entropy_first + entropy_second)
-    nmi = mutual_information / average_entropy if average_entropy else 1.0
-    variation_information = entropy_first + entropy_second - 2.0 * mutual_information
-    return {
-        "fmi": float(fmi),
-        "nmi": float(nmi),
-        "variation_information": float(max(0.0, variation_information)),
-    }
+
+def adjacent_distance(
+    incidents: Sequence[SegmenterIncident],
+    results: Sequence[SegmentationResult],
+) -> float:
+    """``D_adj`` -- ``D_i`` averaged over ``I_2 = {i : J_i >= 2}``.
+
+    Averaging over incidents rather than over pairs keeps long logs with many events
+    from dominating the objective, exactly as required by the concept note.
+    """
+    values = [
+        value
+        for incident, result in zip(incidents, results, strict=True)
+        if (value := incident_adjacent_distance(incident, result)) is not None
+    ]
+    return float(np.mean(values)) if values else math.nan
 
 
 def structural_metrics(
     incidents: Sequence[SegmenterIncident],
     results: Sequence[SegmentationResult],
 ) -> dict[str, float]:
+    """Structural description of one candidate segmentation.
+
+    Both Jaccard metrics use complete ``Content`` values from the source selected by
+    ``layout_priority``. ``event_bunch_jaccard_distance`` and ``number_of_events``
+    additionally match the legacy alphabeaver-ml ``event_info_src`` grouping protocol:
+    unique events are grouped into order-sensitive bunches, and ``number_of_events`` is
+    the number of those bunches.
+    """
     if len(incidents) != len(results):
         raise ValueError("incidents and segmentation results must align")
     length_blocks: list[np.ndarray] = []
-    adjacent_distances: list[float] = []
     incident_adjacent_means: list[float] = []
+    legacy_events: list[EventAlphabet] = []
     internal_boundaries = 0
     possible_boundaries = 0
     within_gap_sum = 0.0
@@ -158,6 +160,7 @@ def structural_metrics(
         )
         lengths = np.diff(positions)
         length_blocks.append(lengths)
+        legacy_events.extend(event_type_sets(incident, result))
         internal = positions[1:-1]
         internal_boundaries += int(internal.size)
         possible_boundaries += int(incident.gaps_seconds.size)
@@ -172,49 +175,51 @@ def structural_metrics(
         within_gap_sum += float(within_values.sum(dtype=np.float64))
         within_gap_count += int(within_values.size)
 
-        token_sets = [
-            normalized_tokens(incident.drain_messages[start:end])
-            for start, end in zip(positions[:-1], positions[1:], strict=True)
-        ]
-        incident_distances: list[float] = []
-        for left, right in zip(token_sets[:-1], token_sets[1:], strict=False):
-            distance = 1.0 - jaccard_similarity(left, right)
-            adjacent_distances.append(distance)
-            incident_distances.append(distance)
-        if incident_distances:
-            incident_adjacent_means.append(float(np.mean(incident_distances)))
+        mean_distance = incident_adjacent_distance(incident, result)
+        if mean_distance is not None:
+            incident_adjacent_means.append(mean_distance)
 
     lengths = (
         np.concatenate(length_blocks).astype(np.int64, copy=False)
         if length_blocks
         else np.empty(0, dtype=np.int64)
     )
-    total_events = int(lengths.size)
+    event_occurrence_count = int(lengths.size)
+    event_bunches = _event_bunches(legacy_events)
     events_per_incident = np.asarray([len(result.occurrences) for result in results])
     return {
-        "number_of_events": float(total_events),
-        "event_length_mean": float(lengths.mean()) if total_events else math.nan,
-        "event_length_median": float(np.median(lengths)) if total_events else math.nan,
-        "event_length_p95": float(np.quantile(lengths, 0.95)) if total_events else math.nan,
-        "singleton_share": (
-            float(np.count_nonzero(lengths == 1) / total_events) if total_events else math.nan
+        # alphabeaver-ml reported "Number of event bunches" as the event count.
+        "number_of_events": float(len(event_bunches)),
+        "event_occurrence_count": float(event_occurrence_count),
+        "unique_event_count": float(len(set(legacy_events))),
+        "event_length_mean": float(lengths.mean()) if event_occurrence_count else math.nan,
+        "event_length_median": float(np.median(lengths)) if event_occurrence_count else math.nan,
+        "event_length_p95": (
+            float(np.quantile(lengths, 0.95)) if event_occurrence_count else math.nan
         ),
+        # share of events consisting of exactly one message
+        "singleton_share": (
+            float(np.count_nonzero(lengths == 1) / event_occurrence_count)
+            if event_occurrence_count
+            else math.nan
+        ),
+        # share of message gaps promoted to boundaries; 1.0 means every message is an event
         "boundary_density": (
             internal_boundaries / possible_boundaries if possible_boundaries else 0.0
         ),
+        # share of incidents that were split at all
         "multi_event_fraction": (
             float(np.mean(events_per_incident >= 2)) if events_per_incident.size else 0.0
         ),
+        # share of incidents left as a single event
         "single_event_incident_share": (
             float(np.mean(events_per_incident == 1)) if events_per_incident.size else 0.0
         ),
-        "adjacent_pair_count": float(len(adjacent_distances)),
-        "mean_adjacent_jaccard_distance_micro": (
-            float(np.mean(adjacent_distances)) if adjacent_distances else math.nan
-        ),
-        "mean_adjacent_jaccard_distance_macro": (
+        "adjacent_pair_count": float(len(incident_adjacent_means)),
+        "adjacent_jaccard_distance": (
             float(np.mean(incident_adjacent_means)) if incident_adjacent_means else math.nan
         ),
+        "event_bunch_jaccard_distance": _mean_jaccard_distance_between_bunches(event_bunches),
         "within_gap_mean": (within_gap_sum / within_gap_count if within_gap_count else math.nan),
         "boundary_gap_mean": (
             boundary_gap_sum / boundary_gap_count if boundary_gap_count else math.nan

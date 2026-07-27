@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Iterable
 
-from logan.domain import Incident, SegmenterIncident
+from logan.domain import Incident
 
 
 def _update_length_prefixed(digest: object, value: str) -> None:
@@ -28,9 +28,4 @@ def ordered_identity(parts: Iterable[str]) -> str:
 def exact_event_signature(incident: Incident, start_idx: int, end_idx: int) -> str:
     if not 0 <= start_idx < end_idx <= incident.n_messages:
         raise ValueError("invalid event range for exact signature")
-    return ordered_identity(incident.drain_messages[start_idx:end_idx])
-
-
-def stable_atomic_identities(incident: SegmenterIncident) -> tuple[str, ...]:
-    """Stable per-message identities used only by structural diagnostics."""
-    return tuple(ordered_identity((message,)) for message in incident.drain_messages)
+    return ordered_identity(incident.messages[start_idx:end_idx])
