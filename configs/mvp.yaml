@@ -8,9 +8,9 @@ progress:
   mininterval: 1.0
 
 data:
-  logs_dir: /home/v_samedov/logs
-  incident_parquet_basename: tatlin-health.parquet
-  include_datasets: [archive_48]
+  logs_dir: local_dir_path
+  incident_parquet_basename: incident.parquet
+  include_datasets: [dataset]
   layout_priority: [drain_preproc_logs, prefiltering_logs]
   incident_dir_regex: '^(?P<ordinal>[0-9]+)_(?P<source>.+)_(?P<root_cause>[^_]+)_(?P<stream>sp[0-9]+)$'
   null_root_cause_tokens: ['', unknown, unresolved, none, 'null', nan]
